@@ -58,7 +58,12 @@ jobs:
           Invoke-WebRequest "https://github.com/SagerNet/sing-box/releases/download/v${ver}/${zip}" -OutFile $zip
           Expand-Archive $zip -Force -DestinationPath sb
           $exe = (Get-ChildItem sb -Recurse -Filter sing-box.exe | Select-Object -First 1).FullName
-          Start-Process -FilePath $exe -ArgumentList @('run','-c','sing-box-config.json') -WindowStyle Hidden
+          Start-Process -FilePath $exe -ArgumentList @('run','-c','sing-box-config.json') -WindowStyle Hidden -RedirectStandardOutput sb-out.log -RedirectStandardError sb-err.log
+          Start-Sleep -Seconds 3
+          Write-Host '--- sing-box stdout ---'
+          if (Test-Path sb-out.log) { Get-Content sb-out.log -Tail 30 }
+          Write-Host '--- sing-box stderr ---'
+          if (Test-Path sb-err.log) { Get-Content sb-err.log -Tail 30 }
           $ok = $false
           for ($i = 0; $i -lt 25; $i++) {
             Start-Sleep -Seconds 1
