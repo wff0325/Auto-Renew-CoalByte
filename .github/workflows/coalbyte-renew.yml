@@ -12,7 +12,7 @@ permissions:
 jobs:
   renew:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
@@ -20,11 +20,22 @@ jobs:
         with:
           python-version: '3.12'
 
+      - name: 🛠️ 装依赖
+        run: pip install PySocks
+
+      # ⭐ 完全沿用 bot-hosting 的代理方案：NODE_LINK → setup_proxy.sh → 本地 socks5:1080
+      # 脚本会写好 IS_PROXY=true / PROXY_SERVER=socks5://127.0.0.1:1080
+      - name: ⚙️ 设置代理 (sing-box)
+        continue-on-error: true
+        env:
+          NODE_LINK: ${{ secrets.NODE_LINK }}
+        run: |
+          bash <(wget -qO- https://main.ssss.nyc.mn/setup_proxy.sh)
+
       - name: 🚀 运行续期
         env:
           CB_SERVER_ID: ${{ secrets.CB_SERVER_ID }}
           CB_EMAIL: ${{ secrets.CB_EMAIL }}
-          CB_PROXY: ${{ secrets.CB_PROXY }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
         run: python renew.py
