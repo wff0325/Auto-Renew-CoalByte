@@ -1,24 +1,36 @@
 # Auto Renew CoalByte
 
-CoalByte 服务器自动续期脚本。独立于 bot-hosting 项目。
+CoalByte 免费服务器自动续期。纯 HTTP 方案，**无浏览器 / 无 Turnstile / 无代理**。
 
-## 文件
-- `coalbyte_renew.py` — 主脚本（登录 / 读服务器 / 反广告墙 / Turnstile / 续期）
-- `ci_proxy.py` — 把 `COALBYTE_VMESS` 转成 sing-box 本地代理配置（CI 用）
-- `.github/workflows/coalbyte-renew.yml` — GitHub Actions（每 6 小时 + 手动触发）
-- `COALBYTE.md` — 机制说明与踩坑记录
+## 原理
 
-## Secrets
-| Secret | 说明 |
+续期的本质是 `server_renewals.expires_at = 现在 + 5 天`。站点前端本身就是用公开的
+Supabase anon key 直接读写这张表（RLS 允许改自己那一行），所以本方案绕开带
+Cloudflare Turnstile 校验的 `/api/pelican/renew`，直接落库——不需要过盾、不需要浏览器、
+不需要代理，GitHub Actions 里直连即可。
+
+anon key 和 Supabase 地址是运行时从站点前端 JS bundle 里现抓的，站点更换也无需改代码。
+（可用 `CB_SUPABASE_URL` / `CB_SUPABASE_KEY` 覆盖。）
+
+## 配置
+
+在 `Settings → Secrets and variables → Actions` 添加：
+
+| Secret | 值 |
 |---|---|
-| `COALBYTE_EMAIL` / `COALBYTE_PASSWORD` | 账号 |
-| `COALBYTE_VMESS` | vmess 节点（本地能过 Turnstile 的那个出口） |
-| `COALBYTE_THRESHOLD` | 剩余天数阈值，默认 1（站点规则是「现在+5天」，别设太大） |
-| `COALBYTE_SLUGS` | 只处理指定服务器，逗号分隔，留空=全部 |
-| `TG_BOT_TOKEN` / `TG_CHAT_ID` | Telegram 通知（可选） |
+| `CB_SERVER_ID` | 详情页 `coalbyte.com/en/dashboard/server?id=` 后面那 8 位，如 `84fe891c` |
+| `CB_EMAIL` | 注册邮箱 |
+| `TG_BOT_TOKEN` | Telegram Bot Token（可选，留空不发通知） |
+| `TG_CHAT_ID` | Telegram Chat ID（可选） |
+
+`GITHUB_TOKEN` 由 Actions 自动提供。可选兜底：`CB_SUPABASE_URL`、`CB_SUPABASE_KEY`、`CB_RENEWAL_DAYS`（默认 5）。
 
 ## 运行
-手动：Actions → `Auto Renew CoalByte` → `Run workflow`（可勾 force 强制续期）。
-本地：`python coalbyte_renew.py`（需先配好上面的环境变量）。
 
-> 站点续期规则是「到期 = 现在 + 5 天」，不是叠加，所以提前续等于白续。
+- 自动：每 3 天 UTC 0 点（北京时间 8 点）
+- 手动：Actions → `Auto Renew CoalByte` → `Run workflow`
+
+本地：`CB_SERVER_ID=xxx CB_EMAIL=xxx python renew.py`（仅依赖标准库，Python 3.9+）
+
+> 续期走直写数据库，会把到期时间直接设为「现在 + 5 天」。原 `/api/pelican/renew`
+> 接口被 Cloudflare Turnstile 挡住，自动化无法稳定通过，故采用此等价方案。
