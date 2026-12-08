@@ -8,8 +8,7 @@ on:
         type: boolean
         default: false
   schedule:
-    # 每 6 小时跑一次。站点上限是「现在+5天」，剩余不足 1 天才续，
-    # 所以一天查几次足够，既不浪费额度也不会断。
+    # 站点上限是「现在+5天」，剩余不足 1 天才续，每 6 小时查一次足够
     - cron: '23 */6 * * *'
 
 concurrency:
@@ -18,72 +17,37 @@ concurrency:
 
 permissions:
   contents: write
+  actions: write
 
 jobs:
   renew:
-    # ⭐ 用 Windows runner，跟本地成功环境一致（Edge 有头）。
-    # 关键：必须走 COALBYTE_VMESS 这个节点（出口 35.203.151.101）。
-    # 之前 CI 没接代理，直连 GitHub 机房 IP → iframe 能渲染但永不出 token；
-    # 旧的 NODE_LINK(OVH) 会把 challenges.cloudflare.com 断掉，连 iframe 都没有。
-    runs-on: windows-latest
+    # 完全沿用 bot-hosting 项目的代理方法：ubuntu + setup_proxy.sh(NODE_LINK) + xvfb
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          persist-credentials: true
+      - uses: actions/checkout@v4
 
       - name: ⚙️ 设置 Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.13'
+          python-version: '3.12'
 
-      - name: 🛠️ 安装依赖
+      - name: 🛠️ 安装系统依赖和 Python 依赖
         run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb x11-utils xdotool scrot fonts-noto-cjk jq wget
           pip install patchright requests
+          python -m patchright install chrome
 
-      # 把用户给的 vmess 节点转成浏览器能用的本地代理 (127.0.0.1:1080)。
-      # 这是本地能过 Turnstile 的那个出口；CI 直连机房 IP 永远过不了。
-      - name: 🌐 启动节点代理
-        shell: pwsh
+      # ⭐ 与 bot-hosting 完全相同的代理方法：NODE_LINK → setup_proxy.sh → 本地 socks5
+      # 脚本会写入 IS_PROXY=true / PROXY_SERVER=socks5://127.0.0.1:1080
+      - name: ⚙️ 设置代理 (sing-box)
+        continue-on-error: true
         env:
-          COALBYTE_VMESS: ${{ secrets.COALBYTE_VMESS }}
+          NODE_LINK: ${{ secrets.NODE_LINK }}
         run: |
-          python ci_proxy.py
-          if ($LASTEXITCODE -ne 0) { throw "代理配置生成失败：请检查 COALBYTE_VMESS" }
-          $ver = '1.14.8'
-          $zip = "sing-box-${ver}-windows-amd64.zip"
-          Invoke-WebRequest "https://github.com/SagerNet/sing-box/releases/download/v${ver}/${zip}" -OutFile $zip
-          Expand-Archive $zip -Force -DestinationPath sb
-          $exe = (Get-ChildItem sb -Recurse -Filter sing-box.exe | Select-Object -First 1).FullName
-          Start-Process -FilePath $exe -ArgumentList @('run','-c','sing-box-config.json') -WindowStyle Hidden -RedirectStandardOutput sb-out.log -RedirectStandardError sb-err.log
-          Start-Sleep -Seconds 3
-          Write-Host '--- sing-box stdout ---'
-          if (Test-Path sb-out.log) { Get-Content sb-out.log -Tail 30 }
-          Write-Host '--- sing-box stderr ---'
-          if (Test-Path sb-err.log) { Get-Content sb-err.log -Tail 30 }
-          $ok = $false
-          for ($i = 0; $i -lt 25; $i++) {
-            Start-Sleep -Seconds 1
-            try {
-              $r = Invoke-WebRequest 'https://api.ipify.org?format=json' -Proxy 'http://127.0.0.1:1080' -TimeoutSec 10
-              Write-Host "代理出口 IP: $($r.Content)"
-              $ok = $true
-              break
-            } catch { }
-          }
-          if (-not $ok) { throw "本地代理未就绪（1080 端口不通）" }
-
-      # 登录态留在 profile 里，缓存下来能少走一次登录
-      - name: 💾 缓存浏览器 profile
-        uses: actions/cache@v4
-        with:
-          path: .coal_profile
-          key: coal-profile-${{ runner.os }}-${{ github.run_number }}
-          restore-keys: |
-            coal-profile-${{ runner.os }}-
+          bash <(wget -qO- https://main.ssss.nyc.mn/setup_proxy.sh)
 
       - name: 🚀 运行续期脚本
         env:
@@ -93,15 +57,21 @@ jobs:
           COALBYTE_SLUGS: ${{ secrets.COALBYTE_SLUGS }}
           COALBYTE_TS_TIMEOUT: '180'
           COALBYTE_FORCE: ${{ inputs.force }}
-          COALBYTE_PROXY: 'http://127.0.0.1:1080'
           HEADLESS: 'false'
           PYTHONIOENCODING: 'utf-8'
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
         run: |
-          # Windows runner 有真实桌面，直接有头跑（跟本地一致）。
-          # 失败会以非 0 退出码结束 —— 别用 `|| true` 掩盖，否则会"绿勾但其实没续上"。
-          python -u coalbyte_renew.py
+          # 失败以非 0 退出，不用 `|| true` 掩盖
+          xvfb-run --auto-servernum python3 -u coalbyte_renew.py
+
+      - name: 🧽 清理进程和临时文件
+        if: always()
+        run: |
+          pkill -f sing-box || true
+          pkill -f chrome || true
+          pkill -f Xvfb || true
+          rm -f sing-box sing-box-config.json sing-box.log
 
       # 心跳：即使续期失败也更新，避免仓库长期无活动被 GitHub 停用工作流
       - name: 🕒 更新时间
@@ -123,7 +93,6 @@ jobs:
 
       - name: 🧹 清理旧运行记录
         if: always()
-        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
