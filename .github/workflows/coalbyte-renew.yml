@@ -1,118 +1,38 @@
 name: Auto Renew CoalByte
 
 on:
-  workflow_dispatch:
-    # 手动触发一律强制续期、忽略阈值，方便直接看 Turnstile（过盾）日志。
-    # 只有定时触发才按阈值判断是否到期。
   schedule:
-    # 站点上限是「现在+5天」，剩余不足 1 天才续，每 6 小时查一次足够
-    - cron: '23 */6 * * *'
-
-concurrency:
-  group: coalbyte-renew-group
-  cancel-in-progress: false
+    - cron: '0 0 */3 * *'   # 每 3 天 UTC 0 点（北京时间 8 点）
+  workflow_dispatch:        # 手动触发，用于验证
 
 permissions:
-  contents: write
   actions: write
+  contents: read
 
 jobs:
   renew:
-    # 完全沿用 bot-hosting 项目的代理方法：ubuntu + setup_proxy.sh(NODE_LINK) + xvfb
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
-
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
 
-      - name: ⚙️ 设置 Python
-        uses: actions/setup-python@v5
+      - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
 
-      - name: 🛠️ 安装系统依赖和 Python 依赖
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y xvfb x11-utils xdotool scrot fonts-noto-cjk jq wget
-          pip install patchright requests
-          python -m patchright install chrome
-
-      # ⭐ 与 bot-hosting 完全相同的代理方法：NODE_LINK → setup_proxy.sh → 本地 socks5
-      # 脚本会写入 IS_PROXY=true / PROXY_SERVER=socks5://127.0.0.1:1080
-      - name: ⚙️ 设置代理 (sing-box)
-        continue-on-error: true
+      - name: 🚀 运行续期
         env:
-          NODE_LINK: ${{ secrets.NODE_LINK }}
-        run: |
-          bash <(wget -qO- https://main.ssss.nyc.mn/setup_proxy.sh)
-
-      # 把浏览器实际出口 IP 打到日志里，方便确认代理是否生效
-      - name: 🌐 检查出口 IP
-        continue-on-error: true
-        run: |
-          echo "IS_PROXY=${IS_PROXY:-unset}  PROXY_SERVER=${PROXY_SERVER:-unset}"
-          echo -n "本机直连出口 IP: "
-          curl -fsS --max-time 15 https://api.ipify.org || echo "(查询失败)"
-          echo
-          if [ "${IS_PROXY:-false}" = "true" ] && [ -n "${PROXY_SERVER:-}" ]; then
-            echo -n "经代理出口 IP: "
-            curl -fsS --max-time 15 -x "$PROXY_SERVER" https://api.ipify.org || echo "(查询失败)"
-            echo
-          fi
-
-      - name: 🚀 运行续期脚本
-        env:
-          COALBYTE_EMAIL: ${{ secrets.COALBYTE_EMAIL }}
-          COALBYTE_PASSWORD: ${{ secrets.COALBYTE_PASSWORD }}
-          COALBYTE_THRESHOLD: ${{ secrets.COALBYTE_THRESHOLD }}
-          COALBYTE_SLUGS: ${{ secrets.COALBYTE_SLUGS }}
-          COALBYTE_TS_TIMEOUT: '180'
-          # 手动触发强制续期（绕过阈值），定时触发按阈值
-          COALBYTE_FORCE: ${{ github.event_name == 'workflow_dispatch' }}
-          HEADLESS: 'false'
-          PYTHONIOENCODING: 'utf-8'
+          CB_SERVER_ID: ${{ secrets.CB_SERVER_ID }}
+          CB_EMAIL: ${{ secrets.CB_EMAIL }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
-        run: |
-          # 失败以非 0 退出，不用 `|| true` 掩盖
-          xvfb-run --auto-servernum python3 -u coalbyte_renew.py
+        run: python renew.py
 
-      - name: 🧽 清理进程和临时文件
+      - name: 🧹 只保留最近一次运行记录
         if: always()
         run: |
-          pkill -f sing-box || true
-          pkill -f chrome || true
-          pkill -f Xvfb || true
-          rm -f sing-box sing-box-config.json sing-box.log
-
-      # 心跳：即使续期失败也更新，避免仓库长期无活动被 GitHub 停用工作流
-      - name: 🕒 更新时间
-        if: always()
-        shell: bash
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          echo "$(TZ=Asia/Shanghai date +'%Y-%m-%d %H:%M:%S')" > time.txt
-          git add time.txt
-          if git diff --cached --quiet; then
-            echo "No need to commit"
-          else
-            git commit -m "⏱️ Auto Update by Github Actions $(TZ=Asia/Shanghai date +'%Y-%m-%d %H:%M:%S')"
-            for i in {1..2..3}; do
-              git pull --rebase origin main && git push origin main && break || sleep 2
-            done
-          fi
-
-      - name: 🧹 清理旧运行记录
-        if: always()
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          runs=$(gh run list --workflow="${{ github.workflow }}" --limit=100 --json databaseId --jq '.[].databaseId')
-          count=0
-          for run_id in $runs; do
-            count=$((count + 1))
-            if [ $count -gt 1 ]; then
-              gh run delete $run_id || true
-            fi
+          for id in $(gh api "repos/${{ github.repository }}/actions/runs?per_page=100" --jq '.workflow_runs[] | select(.id != ${{ github.run_id }}) | .id'); do
+            gh api -X DELETE "repos/${{ github.repository }}/actions/runs/$id" >/dev/null 2>&1 || true
           done
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
