@@ -1,8 +1,8 @@
 name: Auto Renew CoalByte
 
 on:
-  schedule:
-    - cron: '0 0 */3 * *'   # 每 3 天 UTC 0 点（北京时间 8 点）
+  #schedule:
+    #- cron: '0 0 */3 * *'   # 每 3 天 UTC 0 点（北京时间 8 点）
   workflow_dispatch:        # 手动触发，用于验证
 
 permissions:
