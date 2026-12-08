@@ -8,6 +8,14 @@ import json
 import os
 import sys
 
+# Windows runner 控制台是 cp1252，中文日志会直接崩 → 强制 UTF-8
+for _s in (sys.stdout, sys.stderr):
+    try:
+        if (_s.encoding or "").lower().replace("-", "") != "utf8":
+            _s.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
 
 def main():
     link = (os.environ.get("COALBYTE_VMESS") or "").strip()
