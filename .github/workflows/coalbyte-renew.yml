@@ -24,6 +24,7 @@ jobs:
         env:
           CB_SERVER_ID: ${{ secrets.CB_SERVER_ID }}
           CB_EMAIL: ${{ secrets.CB_EMAIL }}
+          CB_PROXY: ${{ secrets.CB_PROXY }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
         run: python renew.py
