@@ -23,18 +23,37 @@ EMAIL = os.environ.get("CB_EMAIL", "")
 SB_URL = os.environ.get("CB_SUPABASE_URL", "")
 SB_KEY = os.environ.get("CB_SUPABASE_KEY", "")
 RENEWAL_DAYS = int(os.environ.get("CB_RENEWAL_DAYS", "5"))
-# 可选代理：http://host:port 或 socks5://host:port。不设则走环境变量/直连。
-CB_PROXY = os.environ.get("CB_PROXY", "").strip()
+# 代理：完全沿用 bot-hosting 的方案 —— setup_proxy.sh 读 NODE_LINK 起本地代理，
+# 并把 PROXY_SERVER 写进 GITHUB_ENV；脚本这里只读 IS_PROXY / PROXY_SERVER。
+IS_PROXY = (os.environ.get("IS_PROXY") or "false").lower() == "true"
+PROXY_SERVER = (os.environ.get("PROXY_SERVER") or "").strip()
 TG_TOKEN = os.environ.get("TG_BOT_TOKEN", "")
 TG_CHAT = os.environ.get("TG_CHAT_ID", "")
 RETRIES = 3
 RETRY_WAIT = 15
 BJ = timezone(timedelta(hours=8))
 
-# 构造 opener：显式代理优先，否则沿用环境变量（HTTP_PROXY/HTTPS_PROXY），都没有则直连
-if CB_PROXY:
-    _ph = urllib.request.ProxyHandler({"http": CB_PROXY, "https": CB_PROXY})
-    OPENER = urllib.request.build_opener(_ph)
+# 构造 opener：socks5 本地代理用 PySocks（urllib 原生不支持 socks5）
+if IS_PROXY and PROXY_SERVER:
+    print("proxy " + PROXY_SERVER)
+    try:
+        import socks
+        from sockshandler import SocksiPyHandler
+    except ImportError:
+        print("FATAL 走 socks5 代理需要 PySocks，请先 pip install PySocks")
+        raise
+    m = re.match(r"^socks5://(?:([^@/]+)@)?([^:/]+)(?::(\d+))?/?$", PROXY_SERVER)
+    if not m:
+        # http 代理用原生 ProxyHandler
+        OPENER = urllib.request.build_opener(urllib.request.ProxyHandler(
+            {"http": PROXY_SERVER, "https": PROXY_SERVER}))
+    else:
+        userinfo, host, port = m.group(1), m.group(2), int(m.group(3) or 1080)
+        user = pwd = ""
+        if userinfo and ":" in userinfo:
+            user, pwd = userinfo.split(":", 1)
+        OPENER = urllib.request.build_opener(
+            SocksiPyHandler(socks.SOCKS5, host, port, username=user, password=pwd))
 else:
     OPENER = urllib.request.build_opener()
 
@@ -43,7 +62,7 @@ def print_exit_ip():
     """打印实际出口 IP，确认代理是否生效。"""
     try:
         ip = OPENER.open("https://api.ipify.org", timeout=12).read().decode("utf-8", "replace").strip()
-        print("exit ip " + ip + (" (via " + CB_PROXY + ")" if CB_PROXY else ""))
+        print("exit ip " + ip + (" (via " + PROXY_SERVER + ")" if (IS_PROXY and PROXY_SERVER) else ""))
     except Exception as ex:
         print("exit ip check failed: " + type(ex).__name__ + " " + str(ex)[:80])
 
