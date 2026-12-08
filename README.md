@@ -22,7 +22,7 @@ anon key 和 Supabase 地址是运行时从站点前端 JS bundle 里现抓的�
 | `CB_EMAIL` | 注册邮箱 |
 | `TG_BOT_TOKEN` | Telegram Bot Token（可选，留空不发通知） |
 | `TG_CHAT_ID` | Telegram Chat ID（可选） |
-| `CB_PROXY` | 可选代理，如 `http://host:port` 或 `socks5://host:port`；不填则直连 |
+| `NODE_LINK` | 可选节点（bot-hosting 同款），setup_proxy.sh 起本地代理；不填则直连 |
 
 `GITHUB_TOKEN` 由 Actions 自动提供。可选兜底：`CB_SUPABASE_URL`、`CB_SUPABASE_KEY`、`CB_RENEWAL_DAYS`（默认 5）。
 
