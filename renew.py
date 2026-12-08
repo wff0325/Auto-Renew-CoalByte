@@ -23,11 +23,29 @@ EMAIL = os.environ.get("CB_EMAIL", "")
 SB_URL = os.environ.get("CB_SUPABASE_URL", "")
 SB_KEY = os.environ.get("CB_SUPABASE_KEY", "")
 RENEWAL_DAYS = int(os.environ.get("CB_RENEWAL_DAYS", "5"))
+# 可选代理：http://host:port 或 socks5://host:port。不设则走环境变量/直连。
+CB_PROXY = os.environ.get("CB_PROXY", "").strip()
 TG_TOKEN = os.environ.get("TG_BOT_TOKEN", "")
 TG_CHAT = os.environ.get("TG_CHAT_ID", "")
 RETRIES = 3
 RETRY_WAIT = 15
 BJ = timezone(timedelta(hours=8))
+
+# 构造 opener：显式代理优先，否则沿用环境变量（HTTP_PROXY/HTTPS_PROXY），都没有则直连
+if CB_PROXY:
+    _ph = urllib.request.ProxyHandler({"http": CB_PROXY, "https": CB_PROXY})
+    OPENER = urllib.request.build_opener(_ph)
+else:
+    OPENER = urllib.request.build_opener()
+
+
+def print_exit_ip():
+    """打印实际出口 IP，确认代理是否生效。"""
+    try:
+        ip = OPENER.open("https://api.ipify.org", timeout=12).read().decode("utf-8", "replace").strip()
+        print("exit ip " + ip + (" (via " + CB_PROXY + ")" if CB_PROXY else ""))
+    except Exception as ex:
+        print("exit ip check failed: " + type(ex).__name__ + " " + str(ex)[:80])
 
 
 def tg_send(text):
@@ -65,7 +83,7 @@ def http(url, data=None, method=None, headers=None, timeout=30):
         hdrs["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=body, headers=hdrs,
                                  method=method or ("POST" if body else "GET"))
-    with urllib.request.urlopen(req, timeout=timeout) as r:
+    with OPENER.open(req, timeout=timeout) as r:
         return r.status, r.read().decode("utf-8", "replace")
 
 
@@ -108,6 +126,7 @@ def main():
     if not SERVER_ID or not EMAIL:
         print("FAILED CB_SERVER_ID / CB_EMAIL not set")
         return 1
+    print_exit_ip()
     sb_url, key = discover_supabase()
     if not sb_url or not key:
         print("FAILED cannot discover supabase endpoint")
