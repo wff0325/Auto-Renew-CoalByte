@@ -35,8 +35,13 @@ def main():
             "tag": "mixed-in",
             "listen": "127.0.0.1",
             "listen_port": 1080,
-            "sniff": True,
+            "tcp": True,
+            "udp": True,
         }],
+        # sing-box 1.13+ 把 sniff 从 inbound 字段挪到 route action
+        "route": {
+            "rules": [{"inbound": "mixed-in", "action": "sniff"}],
+        },
         "outbounds": [{
             "type": "vmess",
             "tag": "proxy",
