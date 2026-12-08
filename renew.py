@@ -141,6 +141,31 @@ def fetch_row(sb_url, key):
     return rows[0] if rows else None
 
 
+def fetch_server_info():
+    """从站点公开 API 拿服务器详情，用于丰富通知。失败不影响续期。"""
+    try:
+        q = ("/api/pelican/servers?email=" + quote(EMAIL) + "&username=" + quote(EMAIL))
+        _, raw = http(BASE + q)
+        data = json.loads(raw)
+        for s in data.get("servers") or []:
+            if (s.get("identifier") or str(s.get("id"))) == SERVER_ID:
+                return s
+    except Exception:
+        pass
+    return {}
+
+
+def fmt_bj(iso):
+    """把 UTC ISO 时间转北京时间显示。"""
+    try:
+        from datetime import datetime as _dt
+        s = str(iso).replace("Z", "+00:00")
+        d = _dt.fromisoformat(s)
+        return d.astimezone(BJ).strftime("%Y-%m-%d %H:%M")
+    except Exception:
+        return str(iso)[:16]
+
+
 def main():
     if not SERVER_ID or not EMAIL:
         print("FAILED CB_SERVER_ID / CB_EMAIL not set")
@@ -191,12 +216,33 @@ def main():
                 continue
 
             remaining = RENEWAL_DAYS * 86400
-            expires_disp = exp[:16].replace("T", " ")
             now_bj = datetime.now(BJ).strftime("%Y-%m-%d %H:%M:%S")
             print("OK remaining=" + str(remaining) + " expires=" + exp + " days=" + str(RENEWAL_DAYS))
-            tg_send("✅ CoalByte 续期成功\n⏱️ 过期时间 " + fmt_remaining(remaining)
-                    + "（" + expires_disp + " UTC）\n👤 账号 " + mask(EMAIL)
-                    + "\n⏱️ 运行时间 " + now_bj + "（北京时间）")
+
+            # 拉服务器详情，让通知更好看（拿不到也不影响续期结果）
+            info = fetch_server_info()
+            name = info.get("name") or SERVER_ID
+            sub = info.get("subdomain") or "-"
+            limits = info.get("limits") or {}
+            spec = limits.get("memoryGB") or (str(limits.get("memory", 0) // 1024) + "GB" if limits.get("memory") else "?")
+            disk = limits.get("diskGB") or (str(limits.get("disk", 0) // 1024) + "GB" if limits.get("disk") else "?")
+            panel = info.get("panelUrl") or ""
+            svc = (info.get("service") or {}).get("title") or "-"
+
+            lines = [
+                "✅ CoalByte 续期成功",
+                "",
+                "🖥️ 服务器: " + str(name) + " (" + SERVER_ID + ")",
+                "🐳 类型: " + str(svc),
+                "📍 地址: " + str(sub),
+                "📊 配置: " + str(spec) + "GB 内存 / " + str(disk) + "GB 磁盘",
+                "⏰ 到期: " + fmt_bj(exp) + "（北京时间）",
+                "⏳ 剩余: " + str(RENEWAL_DAYS) + " 天",
+            ]
+            if panel:
+                lines.append("🔗 面板: " + panel)
+            lines += ["", "👤 账号: " + mask(EMAIL), "🕐 执行: " + now_bj]
+            tg_send("\n".join(lines))
             return 0
         except urllib.error.HTTPError as ex:
             last = "HTTP " + str(ex.code) + " " + ex.read().decode("utf-8", "replace")[:200]
