@@ -2,11 +2,8 @@ name: Auto Renew CoalByte
 
 on:
   workflow_dispatch:
-    inputs:
-      force:
-        description: '忽略阈值，强制续期一次（用于验证链路）'
-        type: boolean
-        default: false
+    # 手动触发一律强制续期、忽略阈值，方便直接看 Turnstile（过盾）日志。
+    # 只有定时触发才按阈值判断是否到期。
   schedule:
     # 站点上限是「现在+5天」，剩余不足 1 天才续，每 6 小时查一次足够
     - cron: '23 */6 * * *'
@@ -49,6 +46,20 @@ jobs:
         run: |
           bash <(wget -qO- https://main.ssss.nyc.mn/setup_proxy.sh)
 
+      # 把浏览器实际出口 IP 打到日志里，方便确认代理是否生效
+      - name: 🌐 检查出口 IP
+        continue-on-error: true
+        run: |
+          echo "IS_PROXY=${IS_PROXY:-unset}  PROXY_SERVER=${PROXY_SERVER:-unset}"
+          echo -n "本机直连出口 IP: "
+          curl -fsS --max-time 15 https://api.ipify.org || echo "(查询失败)"
+          echo
+          if [ "${IS_PROXY:-false}" = "true" ] && [ -n "${PROXY_SERVER:-}" ]; then
+            echo -n "经代理出口 IP: "
+            curl -fsS --max-time 15 -x "$PROXY_SERVER" https://api.ipify.org || echo "(查询失败)"
+            echo
+          fi
+
       - name: 🚀 运行续期脚本
         env:
           COALBYTE_EMAIL: ${{ secrets.COALBYTE_EMAIL }}
@@ -56,7 +67,8 @@ jobs:
           COALBYTE_THRESHOLD: ${{ secrets.COALBYTE_THRESHOLD }}
           COALBYTE_SLUGS: ${{ secrets.COALBYTE_SLUGS }}
           COALBYTE_TS_TIMEOUT: '180'
-          COALBYTE_FORCE: ${{ inputs.force }}
+          # 手动触发强制续期（绕过阈值），定时触发按阈值
+          COALBYTE_FORCE: ${{ github.event_name == 'workflow_dispatch' }}
           HEADLESS: 'false'
           PYTHONIOENCODING: 'utf-8'
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
