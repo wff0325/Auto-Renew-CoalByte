@@ -18,7 +18,7 @@ anon key 和 Supabase 地址是运行时从站点前端 JS bundle 里现抓的�
 
 | Secret | 值 |
 |---|---|
-| `CB_SERVER_ID` | 详情页 `coalbyte.com/en/dashboard/server?id=` 后面那 8 位，如 `84fe891c` |
+| `CB_SERVER_ID` | 详情页 `coalbyte.com/en/dashboard/server?id=` 后面那 8 位，如 `` |
 | `CB_EMAIL` | 注册邮箱 |
 | `TG_BOT_TOKEN` | Telegram Bot Token（可选，留空不发通知） |
 | `TG_CHAT_ID` | Telegram Chat ID（可选） |
