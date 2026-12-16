@@ -1,9 +1,14 @@
 name: Auto Renew CoalByte
 
 on:
-  #schedule:
-    #- cron: '0 0 */3 * *'   # 每 3 天 UTC 0 点（北京时间 8 点）
-  workflow_dispatch:        # 手动触发，用于验证
+  schedule:
+    - cron: '0 */6 * * *'   # 每 6 小时跑一次：自动签到 + 领任务 + 到阈值时自动续期
+  workflow_dispatch:        # 手动触发
+    inputs:
+      force_renew:
+        description: '强制续期（忽略剩余时间阈值，立即扣 25 Credits 续 5 天）'
+        type: boolean
+        default: false
 
 permissions:
   actions: write
@@ -12,7 +17,7 @@ permissions:
 jobs:
   renew:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
 
@@ -21,7 +26,11 @@ jobs:
           python-version: '3.12'
 
       - name: 🛠️ 装依赖
-        run: pip install PySocks
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb
+          pip install PySocks patchright
+          python -m patchright install --with-deps chromium || python -m patchright install chromium
 
       # ⭐ 完全沿用 bot-hosting 的代理方案：NODE_LINK → setup_proxy.sh → 本地 socks5:1080
       # 脚本会写好 IS_PROXY=true / PROXY_SERVER=socks5://127.0.0.1:1080
@@ -32,13 +41,26 @@ jobs:
         run: |
           bash <(wget -qO- https://main.ssss.nyc.mn/setup_proxy.sh)
 
-      - name: 🚀 运行续期
+      - name: 🚀 自动签到任务 & 续期
         env:
           CB_SERVER_ID: ${{ secrets.CB_SERVER_ID }}
           CB_EMAIL: ${{ secrets.CB_EMAIL }}
+          CB_PASSWORD: ${{ secrets.CB_PASSWORD }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
-        run: python renew.py
+          CB_RENEW_THRESHOLD_HOURS: ${{ inputs.force_renew && '999999' || vars.CB_RENEW_THRESHOLD_HOURS || '36' }}
+          CB_HEADLESS: 'false'
+        run: |
+          xvfb-run --auto-servernum --server-args="-screen 0 1440x900x24" \
+            python -u renew.py
+
+      - name: 📸 失败时上传截图
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: failure-screenshot
+          path: turnstile_failed.png
+          if-no-files-found: ignore
 
       - name: 🧹 只保留最近一次运行记录
         if: always()
