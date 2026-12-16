@@ -363,12 +363,16 @@ async (sitekey) => {
     if (window.turnstile && window.turnstile.render) return res();
     const s = document.createElement('script');
     s.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
-    s.onload = () => res();
+    s.onload = () => setTimeout(res, 200);
     s.onerror = () => rej(new Error('turnstile script load failed'));
     document.head.appendChild(s);
   });
   await load();
-  await new Promise(r => setTimeout(r, 400));
+  // api.js may set window.turnstile asynchronously after onload
+  for (let i = 0; i < 80 && !(window.turnstile && window.turnstile.render); i++) {
+    await new Promise(r => setTimeout(r, 100));
+  }
+  if (!window.turnstile || !window.turnstile.render) throw new Error('turnstile api not ready');
   let host = document.getElementById('cb-ts-host');
   if (!host) {
     host = document.createElement('div');
@@ -429,6 +433,27 @@ def get_turnstile_token(attempts=3):
                 page.goto(BASE + "/en", wait_until="domcontentloaded", timeout=60000)
                 page.wait_for_timeout(2000)
                 page.evaluate(TURNSTILE_JS, sitekey)
+                # Turnstile renders a cross-origin iframe inside the host; the real
+                # checkbox lives there, not in the host div.
+                widget = None
+                for fr in page.frames:
+                    if fr is page.main_frame:
+                        continue
+                    try:
+                        if fr.locator('.cbf-checkbox, input[type=checkbox], [role=checkbox]').count() > 0:
+                            widget = fr
+                            break
+                    except Exception:
+                        pass
+                if widget is None:
+                    for fr in page.frames:
+                        if fr is page.main_frame:
+                            continue
+                        url = fr.url or ""
+                        if 'challenges.cloudflare.com' in url:
+                            widget = fr
+                            break
+                print("  turnstile widget frame: " + (widget.url[:80] if widget else "not found"))
 
                 deadline = time.time() + 75
                 last_click = 0
@@ -445,16 +470,16 @@ def get_turnstile_token(attempts=3):
                         if err == "600010":
                             break
                     now = time.time()
-                    if now - last_click >= 5:
+                    if widget is not None and now - last_click >= 5:
                         last_click = now
                         try:
-                            rect = page.evaluate(
-                                "() => { const el = document.getElementById('cb-ts-host');"
-                                " if (!el) return null; const r = el.getBoundingClientRect();"
-                                " return {x:r.x, y:r.y, w:r.width, h:r.height}; }")
-                            if rect and rect.get("w", 0) > 0:
-                                cx = rect["x"] + 18
-                                cy = rect["y"] + rect["h"] / 2
+                            box = widget.locator(
+                                '.cbf-checkbox, input[type=checkbox], [role=checkbox]').first.bounding_box(timeout=3000)
+                            if not box:
+                                box = widget.locator('body').bounding_box(timeout=3000)
+                            if box and box.get("width", 0) > 0:
+                                cx = box["x"] + box["width"] / 2
+                                cy = box["y"] + box["height"] / 2
                                 page.mouse.move(cx - 30, cy - 12)
                                 page.wait_for_timeout(120)
                                 page.mouse.move(cx, cy, steps=8)
