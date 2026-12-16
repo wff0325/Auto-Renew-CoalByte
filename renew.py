@@ -1,8 +1,29 @@
-"""CoalByte 免费服务器自动续期（Supabase 直写，无浏览器 / 无 Turnstile）。
+﻿"""CoalByte 自动续期 + 自动签到/任务（邮箱密码登录，官方 API + Patchright 过 Turnstile）。
 
-续期的本质就是 server_renewals.expires_at = 现在 + N 天。
-站点前端本身就是用公开 anon key 直接读写 Supabase（RLS 允许改自己那一行），
-所以这里绕开带 Turnstile 校验的 /api/pelican/renew，直接落库。
+流程：
+  1. Supabase 邮箱密码登录拿 access_token（也支持 CB_REFRESH_TOKEN）。
+  2. 自动任务：
+       - 每日签到（/api/quests/claim action=checkin）
+       - 触发 daily_console_pulse：重启服务器（/api/pelican/power signal=restart）
+       - 触发 daily_file_work：写一个探针文件（/api/pelican/files action=write）
+       - 领取所有可领的任务奖励与 CoalByte Pass 等级奖励
+  3. 续期：到期剩余时间 <= 阈值（默认 36 小时）且余额 >= 25 时：
+       - Patchright 启动 Chromium 打开 coalbyte.com，渲染 Turnstile 拿 token
+       - POST /api/pelican/renew 完成续期（+5 天，扣 25 Credits）
+  4. Telegram 通知（可选）。
+
+环境变量：
+  CB_SERVER_ID / CB_EMAIL / CB_PASSWORD（必填；或用 CB_REFRESH_TOKEN）
+  CB_RENEW_THRESHOLD_HOURS  剩余低于多少小时才续期（默认 36）
+  CB_SKIP_QUESTS            true 时跳过任务（默认 false）
+  CB_SKIP_RENEW             true 时跳过续期（默认 false）
+  CB_BROWSER                false 时不用浏览器过 Turnstile（默认 true）
+  CB_HEADLESS               true 时无头运行（默认 false，配合 xvfb-run）
+  CB_TURNSTILE_SITEKEY      覆盖站点 sitekey（默认运行时从站点 bundle 抓）
+  CB_SUPABASE_URL / CB_SUPABASE_KEY  覆盖自动发现的 Supabase 配置
+  IS_PROXY / PROXY_SERVER   setup_proxy.sh 写入的本地代理
+  CB_PROXY                  直接指定代理，如 socks5://127.0.0.1:1080
+  TG_BOT_TOKEN / TG_CHAT_ID Telegram 通知
 """
 
 import json
@@ -18,53 +39,483 @@ from urllib.parse import quote
 BASE = "https://coalbyte.com"
 PAGE_PATH = "/en/dashboard/server"
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:161.0) Gecko/20100101 Firefox/161.0"
-SERVER_ID = os.environ.get("CB_SERVER_ID", "")
-EMAIL = os.environ.get("CB_EMAIL", "")
-SB_URL = os.environ.get("CB_SUPABASE_URL", "")
-SB_KEY = os.environ.get("CB_SUPABASE_KEY", "")
-RENEWAL_DAYS = int(os.environ.get("CB_RENEWAL_DAYS", "5"))
-# 代理：完全沿用 bot-hosting 的方案 —— setup_proxy.sh 读 NODE_LINK 起本地代理，
-# 并把 PROXY_SERVER 写进 GITHUB_ENV；脚本这里只读 IS_PROXY / PROXY_SERVER。
+
+SERVER_ID = (os.environ.get("CB_SERVER_ID") or "").strip()
+EMAIL = (os.environ.get("CB_EMAIL") or "").strip()
+PASSWORD = os.environ.get("CB_PASSWORD") or ""
+REFRESH_TOKEN = os.environ.get("CB_REFRESH_TOKEN") or ""
+
+SB_URL = (os.environ.get("CB_SUPABASE_URL") or "").strip().rstrip("/")
+SB_KEY = (os.environ.get("CB_SUPABASE_KEY") or "").strip()
+
+# 当前站点的默认值（discover 失败时兜底）
+DEFAULT_SB_URL = "https://qkizsksiasriyrifkimk.supabase.co"
+DEFAULT_SB_KEY = (
+    "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9."
+    "eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InFraXpza3NpYXNyaXlyaWZraW1rIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODc1MDM3NjEsImV4cCI6MjEwMzA3OTc2MX0."
+    "hJSzbl1YtMiaSQr0lKc5pS-ey6eomF9nirpPfZF9qLc"
+)
+DEFAULT_TURNSTILE_SITEKEY = "0x4AAAAAAGUbJl92hTccKCV2"
+
+THRESHOLD_HOURS = float(os.environ.get("CB_RENEW_THRESHOLD_HOURS", "36"))
+SKIP_QUESTS = (os.environ.get("CB_SKIP_QUESTS") or "false").lower() == "true"
+SKIP_RENEW = (os.environ.get("CB_SKIP_RENEW") or "false").lower() == "true"
+USE_BROWSER = (os.environ.get("CB_BROWSER") or "true").lower() != "false"
+HEADLESS = (os.environ.get("CB_HEADLESS") or "false").lower() == "true"
+
 IS_PROXY = (os.environ.get("IS_PROXY") or "false").lower() == "true"
-PROXY_SERVER = (os.environ.get("PROXY_SERVER") or "").strip()
+PROXY_SERVER = (os.environ.get("CB_PROXY") or os.environ.get("PROXY_SERVER") or "").strip()
+if PROXY_SERVER and not IS_PROXY:
+    IS_PROXY = True
+
 TG_TOKEN = os.environ.get("TG_BOT_TOKEN", "")
 TG_CHAT = os.environ.get("TG_CHAT_ID", "")
-RETRIES = 3
-RETRY_WAIT = 15
 BJ = timezone(timedelta(hours=8))
 
-# 构造 opener：socks5 本地代理用 PySocks（urllib 原生不支持 socks5）
-if IS_PROXY and PROXY_SERVER:
-    print("proxy " + PROXY_SERVER)
-    try:
-        import socks
-        from sockshandler import SocksiPyHandler
-    except ImportError:
-        print("FATAL 走 socks5 代理需要 PySocks，请先 pip install PySocks")
-        raise
-    m = re.match(r"^socks5://(?:([^@/]+)@)?([^:/]+)(?::(\d+))?/?$", PROXY_SERVER)
+
+# --------------------------------------------------------------------------
+# HTTP / proxy
+# --------------------------------------------------------------------------
+def _parse_proxy(url):
+    """返回 (scheme, host, port, user, pwd)。"""
+    m = re.match(r"^(socks5|socks5h|http|https)://(?:([^@/]+)@)?([^:/]+)(?::(\d+))?/?$", url)
     if not m:
-        # http 代理用原生 ProxyHandler
-        OPENER = urllib.request.build_opener(urllib.request.ProxyHandler(
+        return None
+    scheme, userinfo, host, port = m.group(1), m.group(2), m.group(3), m.group(4)
+    user = pwd = ""
+    if userinfo and ":" in userinfo:
+        user, pwd = userinfo.split(":", 1)
+    default_port = {"socks5": 1080, "socks5h": 1080, "http": 8080, "https": 443}[scheme]
+    return scheme, host, int(port or default_port), user, pwd
+
+
+def build_opener():
+    if IS_PROXY and PROXY_SERVER:
+        print("proxy " + PROXY_SERVER)
+        parsed = _parse_proxy(PROXY_SERVER)
+        if parsed and parsed[0] in ("socks5", "socks5h"):
+            try:
+                import socks
+                from sockshandler import SocksiPyHandler
+            except ImportError:
+                print("FATAL 走 socks5 代理需要 PySocks，请先 pip install PySocks")
+                raise
+            _, host, port, user, pwd = parsed
+            return urllib.request.build_opener(
+                SocksiPyHandler(socks.SOCKS5, host, port, username=user, password=pwd))
+        return urllib.request.build_opener(urllib.request.ProxyHandler(
             {"http": PROXY_SERVER, "https": PROXY_SERVER}))
-    else:
-        userinfo, host, port = m.group(1), m.group(2), int(m.group(3) or 1080)
-        user = pwd = ""
-        if userinfo and ":" in userinfo:
-            user, pwd = userinfo.split(":", 1)
-        OPENER = urllib.request.build_opener(
-            SocksiPyHandler(socks.SOCKS5, host, port, username=user, password=pwd))
-else:
-    OPENER = urllib.request.build_opener()
+    return urllib.request.build_opener()
+
+
+OPENER = build_opener()
 
 
 def print_exit_ip():
-    """打印实际出口 IP，确认代理是否生效。"""
     try:
         ip = OPENER.open("https://api.ipify.org", timeout=12).read().decode("utf-8", "replace").strip()
         print("exit ip " + ip + (" (via " + PROXY_SERVER + ")" if (IS_PROXY and PROXY_SERVER) else ""))
     except Exception as ex:
         print("exit ip check failed: " + type(ex).__name__ + " " + str(ex)[:80])
+
+
+def http(url, data=None, method=None, headers=None, timeout=30):
+    hdrs = {"User-Agent": UA, "Accept": "*/*", "Accept-Language": "en-US,en;q=0.9"}
+    if headers:
+        hdrs.update(headers)
+    body = None
+    if data is not None:
+        body = json.dumps(data).encode()
+        hdrs["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=body, headers=hdrs,
+                                 method=method or ("POST" if body is not None else "GET"))
+    with OPENER.open(req, timeout=timeout) as r:
+        raw = r.read().decode("utf-8", "replace")
+        return r.status, raw
+
+
+def http_json(url, data=None, method=None, headers=None, timeout=30):
+    """返回 (status, obj_or_text)；HTTP 错误也尽量解析 JSON 返回。"""
+    try:
+        st, raw = http(url, data=data, method=method, headers=headers, timeout=timeout)
+    except urllib.error.HTTPError as ex:
+        raw = ex.read().decode("utf-8", "replace")
+        st = ex.code
+    try:
+        return st, json.loads(raw) if raw.strip() else {}
+    except Exception:
+        return st, raw
+
+
+# --------------------------------------------------------------------------
+# Supabase
+# --------------------------------------------------------------------------
+def discover_supabase():
+    if SB_URL and SB_KEY:
+        return SB_URL, SB_KEY
+    try:
+        _, html = http(BASE + PAGE_PATH)
+        chunks = re.findall(r'/_next/static/chunks/[^"\\\s]+\.js', html)
+        for chunk in chunks:
+            try:
+                _, js = http(BASE + chunk)
+            except Exception:
+                continue
+            m = re.search(
+                r'https://([a-z0-9]{15,})\.supabase\.co"\s*,\s*"(eyJ[A-Za-z0-9_\-\.]{80,})"', js)
+            if m:
+                return "https://" + m.group(1) + ".supabase.co", m.group(2)
+    except Exception as ex:
+        print("discover supabase failed: " + type(ex).__name__ + " " + str(ex)[:100])
+    return "", ""
+
+
+def login(sb_url, sb_key):
+    """邮箱密码（或 refresh_token）登录，返回 session dict。"""
+    if REFRESH_TOKEN and not PASSWORD:
+        url = sb_url + "/auth/v1/token?grant_type=refresh_token"
+        body = {"refresh_token": REFRESH_TOKEN}
+    else:
+        url = sb_url + "/auth/v1/token?grant_type=password"
+        body = {"email": EMAIL, "password": PASSWORD}
+    st, j = http_json(url, data=body, method="POST",
+                      headers={"apikey": sb_key, "Authorization": "Bearer " + sb_key})
+    if st != 200 or not isinstance(j, dict) or not j.get("access_token"):
+        raise RuntimeError("登录失败 HTTP " + str(st) + " " + str(j)[:200])
+    print("login ok user=" + str((j.get("user") or {}).get("id")) + " expires_in=" + str(j.get("expires_in")))
+    return j
+
+
+def auth_headers(token):
+    return {"Authorization": "Bearer " + token, "X-CoalByte-Lang": "en"}
+
+
+# --------------------------------------------------------------------------
+# 站点 API
+# --------------------------------------------------------------------------
+def get_renew_status():
+    q = "/api/pelican/renew?serverId=" + quote(SERVER_ID) + "&email=" + quote(EMAIL)
+    st, j = http_json(BASE + q)
+    if st != 200 or not isinstance(j, dict):
+        raise RuntimeError("查询续期状态失败 HTTP " + str(st) + " " + str(j)[:200])
+    return j
+
+
+def get_server_info():
+    st, j = http_json(BASE + "/api/pelican/server?id=" + quote(SERVER_ID))
+    if st == 200 and isinstance(j, dict) and j.get("server"):
+        return j["server"]
+    return {}
+
+
+def get_balance(token):
+    st, j = http_json(BASE + "/api/credits/balance", headers=auth_headers(token))
+    if st == 200 and isinstance(j, dict) and isinstance(j.get("balance"), (int, float)):
+        return int(j["balance"])
+    return None
+
+
+def get_quests(token):
+    st, j = http_json(BASE + "/api/quests/status", headers=auth_headers(token))
+    if st != 200 or not isinstance(j, dict) or not j.get("success"):
+        raise RuntimeError("查询任务状态失败 HTTP " + str(st) + " " + str(j)[:200])
+    return j
+
+
+def claim(token, action, item_id=None):
+    body = {"action": action}
+    if item_id is not None:
+        body["id"] = item_id
+    st, j = http_json(BASE + "/api/quests/claim", data=body, method="POST",
+                      headers=auth_headers(token))
+    ok = st == 200 and isinstance(j, dict) and j.get("success")
+    return ok, st, j
+
+
+def trigger_console_pulse(token):
+    """重启服务器触发 daily_console_pulse（接口公开，不需要 token）。"""
+    q = "/api/pelican/power?email=" + quote(EMAIL)
+    st, j = http_json(BASE + q, data={"id": SERVER_ID, "signal": "restart"}, method="POST",
+                      headers={"X-CoalByte-Lang": "en"})
+    print("  power restart -> HTTP " + str(st) + " " + str(j)[:160])
+    if st != 200 or not (isinstance(j, dict) and j.get("success")):
+        return False
+    for _ in range(12):
+        time.sleep(5)
+        info = get_server_info()
+        if info.get("status") == "online":
+            print("  server back online")
+            return True
+    return True
+
+
+def trigger_file_work():
+    """写探针文件触发 daily_file_work。"""
+    body = {
+        "id": SERVER_ID,
+        "action": "write",
+        "file": "/.coalbyte_quest_probe.txt",
+        "content": "probe " + datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") + "\n",
+    }
+    st, j = http_json(BASE + "/api/pelican/files", data=body, method="POST",
+                      headers={"X-CoalByte-Lang": "en"})
+    print("  file write -> HTTP " + str(st) + " " + str(j)[:160])
+    return st == 200 and isinstance(j, dict) and j.get("success")
+
+
+def run_quests(token):
+    """自动签到 + 触发任务 + 领取所有奖励。返回摘要 dict。"""
+    summary = {"checkin": None, "claimed": [], "credits_gained": 0,
+               "balance_before": None, "balance_after": None, "errors": []}
+    st = get_quests(token)
+    summary["balance_before"] = int(st.get("balance") or 0)
+    print("quests: balance=" + str(st.get("balance")) + " xp=" + str((st.get("battlepass") or {}).get("xp")))
+
+    # 1) 每日签到
+    checkin = st.get("checkin") or {}
+    if not checkin.get("checked_in_today"):
+        ok, code, j = claim(token, "checkin")
+        if ok:
+            got = int(j.get("credits_awarded") or 0)
+            summary["checkin"] = got
+            summary["credits_gained"] += got
+            print("  checkin ok +" + str(got) + " credits")
+        else:
+            summary["errors"].append("checkin HTTP " + str(code) + " " + str(j)[:120])
+            print("  checkin failed HTTP " + str(code) + " " + str(j)[:160])
+    else:
+        print("  checkin: already checked in today (streak " + str(checkin.get("current_streak")) + ")")
+
+    # 2) 触发需要操作的任务
+    qmap = {q["id"]: q for q in st.get("quests") or []}
+    q = qmap.get("daily_console_pulse")
+    if q and not q.get("claimed") and not q.get("completed"):
+        print("  trigger daily_console_pulse (restart server)")
+        trigger_console_pulse(token)
+    q = qmap.get("daily_file_work")
+    if q and not q.get("claimed") and not q.get("completed"):
+        print("  trigger daily_file_work (write probe file)")
+        trigger_file_work()
+
+    # 3) 领取所有可领的任务 / Battlepass 等级（领完 XP 可能解锁新等级，循环几次）
+    for _ in range(5):
+        st = get_quests(token)
+        quests = [q for q in (st.get("quests") or []) if q.get("claimable")]
+        tiers = [t for t in ((st.get("battlepass") or {}).get("tiers") or []) if t.get("claimable")]
+        if not quests and not tiers:
+            break
+        for q in quests:
+            ok, code, j = claim(token, "quest", q["id"])
+            if ok:
+                got = int(j.get("credits_awarded") or 0)
+                summary["claimed"].append("quest:" + q["id"] + " +" + str(got))
+                summary["credits_gained"] += got
+                print("  claim quest " + q["id"] + " +" + str(got) + " credits (+" + str(j.get("xp_awarded") or 0) + " xp)")
+            else:
+                print("  claim quest " + q["id"] + " failed HTTP " + str(code) + " " + str(j)[:120])
+        for t in tiers:
+            ok, code, j = claim(token, "tier", str(t["tier"]))
+            if ok:
+                got = int(j.get("credits_awarded") or 0)
+                summary["claimed"].append("tier:" + str(t["tier"]) + " +" + str(got))
+                summary["credits_gained"] += got
+                print("  claim pass tier " + str(t["tier"]) + " +" + str(got) + " credits")
+            else:
+                print("  claim pass tier " + str(t["tier"]) + " failed HTTP " + str(code) + " " + str(j)[:120])
+
+    st = get_quests(token)
+    summary["balance_after"] = int(st.get("balance") or 0)
+    remaining = [q["id"] + "(" + str(q.get("progress")) + "/" + str(q.get("target")) + ")"
+                 for q in (st.get("quests") or []) if not q.get("claimed")]
+    if remaining:
+        print("  unclaimed quests: " + ", ".join(remaining))
+    print("quests done: +" + str(summary["credits_gained"]) + " credits, balance " +
+          str(summary["balance_before"]) + " -> " + str(summary["balance_after"]))
+    return summary
+
+
+# --------------------------------------------------------------------------
+# Turnstile (Patchright)
+# --------------------------------------------------------------------------
+def discover_sitekey():
+    env_key = (os.environ.get("CB_TURNSTILE_SITEKEY") or "").strip()
+    if env_key:
+        return env_key
+    try:
+        _, html = http(BASE + PAGE_PATH)
+        chunks = re.findall(r'/_next/static/chunks/app/[^"\\\s]+\.js', html)
+        for chunk in chunks:
+            try:
+                _, js = http(BASE + chunk)
+            except Exception:
+                continue
+            m = re.search(r'0x4AAAAAA[A-Za-z0-9_\-]{10,}', js)
+            if m:
+                return m.group(0)
+    except Exception as ex:
+        print("discover sitekey failed: " + type(ex).__name__ + " " + str(ex)[:100])
+    return DEFAULT_TURNSTILE_SITEKEY
+
+
+TURNSTILE_JS = """
+async (sitekey) => {
+  const load = () => new Promise((res, rej) => {
+    if (window.turnstile && window.turnstile.render) return res();
+    const s = document.createElement('script');
+    s.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+    s.onload = () => res();
+    s.onerror = () => rej(new Error('turnstile script load failed'));
+    document.head.appendChild(s);
+  });
+  await load();
+  await new Promise(r => setTimeout(r, 400));
+  let host = document.getElementById('cb-ts-host');
+  if (!host) {
+    host = document.createElement('div');
+    host.id = 'cb-ts-host';
+    host.style.cssText = 'position:fixed;left:24px;bottom:24px;z-index:2147483647;';
+    document.body.appendChild(host);
+  }
+  window.__cbTs = { token: null, err: null };
+  window.turnstile.render('#cb-ts-host', {
+    sitekey: sitekey,
+    theme: 'dark',
+    appearance: 'always',
+    callback: (t) => { window.__cbTs.token = t; },
+    'error-callback': (e) => { window.__cbTs.err = String(e); },
+    'expired-callback': () => { window.__cbTs.token = null; },
+  });
+  return true;
+}
+"""
+
+
+def get_turnstile_token(attempts=3):
+    """用 Patchright 打开 coalbyte.com 渲染 Turnstile 拿到 token（带重试）。"""
+    try:
+        from patchright.sync_api import sync_playwright
+    except ImportError as ex:
+        raise RuntimeError("patchright 未安装: " + str(ex))
+
+    sitekey = discover_sitekey()
+    print("turnstile sitekey " + sitekey)
+    proxy_cfg = None
+    if IS_PROXY and PROXY_SERVER:
+        parsed = _parse_proxy(PROXY_SERVER)
+        if parsed:
+            scheme, host, port, user, pwd = parsed
+            scheme = "socks5" if scheme == "socks5h" else scheme
+            proxy_cfg = {"server": scheme + "://" + host + ":" + str(port)}
+            if user:
+                proxy_cfg["username"] = user
+                proxy_cfg["password"] = pwd
+    args = [
+        "--no-sandbox",
+        "--disable-dev-shm-usage",
+        "--disable-blink-features=AutomationControlled",
+        "--window-size=1366,850",
+    ]
+    last_err = ""
+    for attempt in range(1, attempts + 1):
+        print("turnstile attempt " + str(attempt) + "/" + str(attempts) + " headless=" + str(HEADLESS))
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=HEADLESS, args=args, proxy=proxy_cfg)
+            ctx = browser.new_context(
+                user_agent=UA, locale="en-US", timezone_id="Europe/Bucharest",
+                viewport={"width": 1366, "height": 850},
+            )
+            page = ctx.new_page()
+            try:
+                page.goto(BASE + "/en", wait_until="domcontentloaded", timeout=60000)
+                page.wait_for_timeout(2000)
+                page.evaluate(TURNSTILE_JS, sitekey)
+
+                deadline = time.time() + 75
+                last_click = 0
+                token = ""
+                while time.time() < deadline:
+                    state = page.evaluate("() => window.__cbTs || {}")
+                    token = state.get("token") or ""
+                    if token:
+                        break
+                    err = str(state.get("err") or "")
+                    if err:
+                        last_err = "turnstile error " + err
+                        print("  " + last_err)
+                        if err == "600010":
+                            break
+                    now = time.time()
+                    if now - last_click >= 5:
+                        last_click = now
+                        try:
+                            rect = page.evaluate(
+                                "() => { const el = document.getElementById('cb-ts-host');"
+                                " if (!el) return null; const r = el.getBoundingClientRect();"
+                                " return {x:r.x, y:r.y, w:r.width, h:r.height}; }")
+                            if rect and rect.get("w", 0) > 0:
+                                cx = rect["x"] + 18
+                                cy = rect["y"] + rect["h"] / 2
+                                page.mouse.move(cx - 30, cy - 12)
+                                page.wait_for_timeout(120)
+                                page.mouse.move(cx, cy, steps=8)
+                                page.wait_for_timeout(120)
+                                page.mouse.click(cx, cy)
+                                print("  clicked turnstile checkbox at " + str(int(cx)) + "," + str(int(cy)))
+                        except Exception as ex:
+                            print("  click err: " + str(ex)[:80])
+                    page.wait_for_timeout(1000)
+                if token:
+                    print("turnstile token ok len=" + str(len(token)))
+                    return token
+                try:
+                    page.screenshot(path="turnstile_failed.png")
+                except Exception:
+                    pass
+            except Exception as ex:
+                last_err = type(ex).__name__ + " " + str(ex)[:160]
+                print("  attempt failed: " + last_err)
+            finally:
+                try:
+                    ctx.close()
+                    browser.close()
+                except Exception:
+                    pass
+            if attempt < attempts:
+                time.sleep(5)
+    raise RuntimeError("Turnstile 获取失败: " + (last_err or "no token"))
+
+
+# --------------------------------------------------------------------------
+# 续期
+# --------------------------------------------------------------------------
+def do_renew(token, turnstile_token):
+    info = get_server_info()
+    server_type = info.get("service_type") or info.get("server_type") or "generic"
+    body = {
+        "serverId": SERVER_ID,
+        "email": EMAIL,
+        "serverType": server_type,
+        "turnstileToken": turnstile_token,
+    }
+    st, j = http_json(BASE + "/api/pelican/renew", data=body, method="POST",
+                      headers=auth_headers(token), timeout=60)
+    print("renew api -> HTTP " + str(st) + " " + str(j)[:300])
+    return st == 200 and isinstance(j, dict) and j.get("success"), j
+
+
+def fmt_bj(iso):
+    try:
+        s = str(iso).replace("Z", "+00:00")
+        d = datetime.fromisoformat(s)
+        return d.astimezone(BJ).strftime("%Y-%m-%d %H:%M")
+    except Exception:
+        return str(iso)[:16]
+
+
+def mask(email):
+    if len(email) <= 2:
+        return email
+    return email[0] + "****" + email[-1]
 
 
 def tg_send(text):
@@ -80,183 +531,114 @@ def tg_send(text):
         print("TG notify failed: " + str(ex))
 
 
-def mask(email):
-    if len(email) <= 2:
-        return email
-    return email[0] + "****" + email[-1]
-
-
-def fmt_remaining(seconds):
-    days = int(seconds) // 86400
-    hours = (int(seconds) % 86400) // 3600
-    return str(days) + "j " + str(hours) + "h"
-
-
-def http(url, data=None, method=None, headers=None, timeout=30):
-    hdrs = {"User-Agent": UA, "Accept": "*/*", "Accept-Language": "en-US,en;q=0.9"}
-    if headers:
-        hdrs.update(headers)
-    body = None
-    if data is not None:
-        body = json.dumps(data).encode()
-        hdrs["Content-Type"] = "application/json"
-    req = urllib.request.Request(url, data=body, headers=hdrs,
-                                 method=method or ("POST" if body else "GET"))
-    with OPENER.open(req, timeout=timeout) as r:
-        return r.status, r.read().decode("utf-8", "replace")
-
-
-def discover_supabase():
-    """anon key 是前端 bundle 里的公开值，运行时现抓，站点换 key 也能跟上。"""
-    if SB_URL and SB_KEY:
-        return SB_URL, SB_KEY
-    _, html = http(BASE + PAGE_PATH)
-    chunks = re.findall(r'/_next/static/chunks/[^"\\\s]+\.js', html)
-    for chunk in chunks:
-        try:
-            _, js = http(BASE + chunk)
-        except Exception:
-            continue
-        m = re.search(
-            r'https://([a-z0-9]{15,})\.supabase\.co"\s*,\s*"(eyJ[A-Za-z0-9_\-\.]{80,})"', js)
-        if m:
-            return "https://" + m.group(1) + ".supabase.co", m.group(2)
-    return "", ""
-
-
-def sb_headers(key):
-    return {
-        "apikey": key,
-        "Authorization": "Bearer " + key,
-        "Accept": "application/json",
-        "Content-Type": "application/json",
-    }
-
-
-def fetch_row(sb_url, key):
-    q = ("/rest/v1/server_renewals?select=*&server_id=eq." + quote(SERVER_ID)
-         + "&user_email=eq." + quote(EMAIL))
-    _, raw = http(sb_url + q, headers=sb_headers(key))
-    rows = json.loads(raw)
-    return rows[0] if rows else None
-
-
-def fetch_server_info():
-    """从站点公开 API 拿服务器详情，用于丰富通知。失败不影响续期。"""
-    try:
-        q = ("/api/pelican/servers?email=" + quote(EMAIL) + "&username=" + quote(EMAIL))
-        _, raw = http(BASE + q)
-        data = json.loads(raw)
-        for s in data.get("servers") or []:
-            if (s.get("identifier") or str(s.get("id"))) == SERVER_ID:
-                return s
-    except Exception:
-        pass
-    return {}
-
-
-def fmt_bj(iso):
-    """把 UTC ISO 时间转北京时间显示。"""
-    try:
-        from datetime import datetime as _dt
-        s = str(iso).replace("Z", "+00:00")
-        d = _dt.fromisoformat(s)
-        return d.astimezone(BJ).strftime("%Y-%m-%d %H:%M")
-    except Exception:
-        return str(iso)[:16]
-
-
 def main():
     if not SERVER_ID or not EMAIL:
         print("FAILED CB_SERVER_ID / CB_EMAIL not set")
         return 1
-    print_exit_ip()
-    sb_url, key = discover_supabase()
-    if not sb_url or not key:
-        print("FAILED cannot discover supabase endpoint")
+    if not PASSWORD and not REFRESH_TOKEN:
+        print("FAILED CB_PASSWORD (or CB_REFRESH_TOKEN) not set")
         return 1
+    print_exit_ip()
+
+    sb_url, sb_key = discover_supabase()
+    if not sb_url or not sb_key:
+        sb_url, sb_key = DEFAULT_SB_URL, DEFAULT_SB_KEY
     print("supabase " + sb_url)
 
-    last = ""
-    for attempt in range(1, RETRIES + 1):
+    lines = ["✅ CoalByte 自动任务", ""]
+    errors = []
+    quest_summary = None
+    renew_result = "skip"
+    renew_detail = ""
+    expires_at = ""
+
+    try:
+        session = login(sb_url, sb_key)
+        token = session["access_token"]
+    except Exception as ex:
+        msg = type(ex).__name__ + " " + str(ex)[:200]
+        print("FAILED login: " + msg)
+        tg_send("❌ CoalByte 登录失败\n👤 " + mask(EMAIL) + "\n🔧 " + msg[:150])
+        return 1
+
+    # 1) 任务
+    if not SKIP_QUESTS:
         try:
-            row = fetch_row(sb_url, key)
-            if not row:
-                last = "no server_renewals row for " + SERVER_ID + " / " + mask(EMAIL)
-                print("attempt " + str(attempt) + " failed: " + last)
-                time.sleep(RETRY_WAIT)
-                continue
-
-            status = row.get("status")
-            if status != "active":
-                print("SKIP status=" + str(status))
-                return 0
-
-            now = datetime.now(timezone.utc)
-            new_exp = (now + timedelta(days=RENEWAL_DAYS)).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "+00:00"
-            stamp = now.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "+00:00"
-            q = ("/rest/v1/server_renewals?server_id=eq." + quote(SERVER_ID)
-                 + "&user_email=eq." + quote(EMAIL))
-            _, raw = http(sb_url + q, data={"expires_at": new_exp, "last_renewed_at": stamp},
-                          method="PATCH",
-                          headers=dict(sb_headers(key), Prefer="return=representation"))
-            patched = json.loads(raw) if raw.strip() else []
-            if not patched:
-                last = "PATCH affected 0 rows (RLS denied?)"
-                print("attempt " + str(attempt) + " failed: " + last)
-                time.sleep(RETRY_WAIT)
-                continue
-
-            check = fetch_row(sb_url, key)
-            exp = str(check.get("expires_at", ""))
-            if not exp.startswith(new_exp[:19]):
-                last = "verify mismatch: " + exp
-                print("attempt " + str(attempt) + " failed: " + last)
-                time.sleep(RETRY_WAIT)
-                continue
-
-            remaining = RENEWAL_DAYS * 86400
-            now_bj = datetime.now(BJ).strftime("%Y-%m-%d %H:%M:%S")
-            print("OK remaining=" + str(remaining) + " expires=" + exp + " days=" + str(RENEWAL_DAYS))
-
-            # 拉服务器详情，让通知更好看（拿不到也不影响续期结果）
-            info = fetch_server_info()
-            name = info.get("name") or SERVER_ID
-            sub = info.get("subdomain") or "-"
-            limits = info.get("limits") or {}
-            spec = limits.get("memoryGB") or (str(limits.get("memory", 0) // 1024) + "GB" if limits.get("memory") else "?")
-            disk = limits.get("diskGB") or (str(limits.get("disk", 0) // 1024) + "GB" if limits.get("disk") else "?")
-            panel = info.get("panelUrl") or ""
-            svc = (info.get("service") or {}).get("title") or "-"
-
-            lines = [
-                "✅ CoalByte 续期成功",
-                "",
-                "🖥️ 服务器: " + str(name) + " (" + SERVER_ID + ")",
-                "🐳 类型: " + str(svc),
-                "📍 地址: " + str(sub),
-                "📊 配置: " + str(spec) + "GB 内存 / " + str(disk) + "GB 磁盘",
-                "⏰ 到期: " + fmt_bj(exp) + "（北京时间）",
-                "⏳ 剩余: " + str(RENEWAL_DAYS) + " 天",
-            ]
-            if panel:
-                lines.append("🔗 面板: " + panel)
-            lines += ["", "👤 账号: " + mask(EMAIL), "🕐 执行: " + now_bj]
-            tg_send("\n".join(lines))
-            return 0
-        except urllib.error.HTTPError as ex:
-            last = "HTTP " + str(ex.code) + " " + ex.read().decode("utf-8", "replace")[:200]
+            quest_summary = run_quests(token)
+            lines.append("🎯 任务: 签到" + ("+" + str(quest_summary["checkin"]) if quest_summary["checkin"] is not None else "已签") +
+                         "，共 +" + str(quest_summary["credits_gained"]) + " Credits")
+            if quest_summary["claimed"]:
+                lines.append("   " + ", ".join(quest_summary["claimed"]))
+            lines.append("💰 余额: " + str(quest_summary["balance_after"]))
+            if quest_summary["errors"]:
+                errors += quest_summary["errors"]
         except Exception as ex:
-            last = type(ex).__name__ + " " + str(ex)[:200]
-        print("attempt " + str(attempt) + " failed: " + last)
-        if attempt < RETRIES:
-            time.sleep(RETRY_WAIT)
+            msg = type(ex).__name__ + " " + str(ex)[:200]
+            print("quests failed: " + msg)
+            errors.append("quests: " + msg)
 
-    print("FAILED " + last)
-    now_bj = datetime.now(BJ).strftime("%Y-%m-%d %H:%M:%S")
-    tg_send("❌ CoalByte 续期失败\n👤 账号 " + mask(EMAIL)
-            + "\n⏱️ 运行时间 " + now_bj + "（北京时间）\n🔧 " + last[:150])
-    return 1
+    # 2) 续期
+    try:
+        status = get_renew_status()
+        remaining = int(status.get("remainingSeconds") or 0)
+        cost = int(status.get("renewCostCredits") or 25)
+        expires_at = status.get("expiresAt") or ""
+        balance = get_balance(token)
+        print("renew status: remaining=" + str(remaining) + "s cost=" + str(cost) + " balance=" + str(balance) + " expires=" + expires_at)
+        if SKIP_RENEW:
+            renew_result = "skip"
+            renew_detail = "CB_SKIP_RENEW=true"
+        elif remaining > THRESHOLD_HOURS * 3600:
+            renew_result = "skip"
+            renew_detail = "剩余 " + str(round(remaining / 3600, 1)) + "h > 阈值 " + str(THRESHOLD_HOURS) + "h"
+        elif balance is not None and balance < cost:
+            renew_result = "fail"
+            renew_detail = "余额不足: " + str(balance) + " < " + str(cost)
+            errors.append(renew_detail)
+        else:
+            if not USE_BROWSER:
+                raise RuntimeError("需要浏览器过 Turnstile，但 CB_BROWSER=false")
+            print("renew: 需要续期，开始获取 Turnstile token ...")
+            ts_token = get_turnstile_token()
+            ok, j = do_renew(token, ts_token)
+            if not ok:
+                renew_result = "fail"
+                renew_detail = "续期接口失败: " + str(j)[:160]
+                errors.append(renew_detail)
+            else:
+                renew_result = "ok"
+                check = get_renew_status()
+                expires_at = check.get("expiresAt") or expires_at
+                renew_detail = "余额 " + str(j.get("new_balance")) + "，到期 " + fmt_bj(expires_at)
+                print("renew OK: " + renew_detail)
+    except Exception as ex:
+        msg = type(ex).__name__ + " " + str(ex)[:200]
+        print("renew failed: " + msg)
+        renew_result = "fail"
+        renew_detail = msg
+        errors.append("renew: " + msg)
+
+    # 3) 通知
+    if not quest_summary:
+        lines.append("🎯 任务: 已跳过")
+    if renew_result == "ok":
+        lines.append("🔄 续期: 成功 ✅ " + renew_detail)
+    elif renew_result == "skip":
+        lines.append("🔄 续期: 跳过 (" + renew_detail + ")" + ("，到期 " + fmt_bj(expires_at) if expires_at else ""))
+    else:
+        lines.append("🔄 续期: 失败 ❌ " + renew_detail)
+    lines += ["", "👤 账号: " + mask(EMAIL), "🕐 执行: " + datetime.now(BJ).strftime("%Y-%m-%d %H:%M:%S") + " (北京时间)"]
+    if errors:
+        lines.append("⚠️ " + "; ".join(errors)[:300])
+    text = "\n".join(lines)
+    print("\n" + text)
+    tg_send(text)
+
+    if renew_result == "fail":
+        return 1
+    if errors and renew_result != "ok":
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
