@@ -394,6 +394,35 @@ async (sitekey) => {
 """
 
 
+def _turnstile_proxy_cfg():
+    if not (IS_PROXY and PROXY_SERVER):
+        return None
+    parsed = _parse_proxy(PROXY_SERVER)
+    if not parsed:
+        return None
+    scheme, host, port, user, pwd = parsed
+    scheme = "socks5" if scheme == "socks5h" else scheme
+    cfg = {"server": scheme + "://" + host + ":" + str(port)}
+    if user:
+        cfg["username"] = user
+        cfg["password"] = pwd
+    return cfg
+
+
+def _probe_turnstile_api(page, label):
+    """Diagnostic: see whether the browser can load Cloudflare's script at all."""
+    try:
+        r = page.evaluate("""async () => {
+          try {
+            const resp = await fetch('https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit', {cache:'no-store'});
+            return {ok: resp.ok, status: resp.status, len: (await resp.text()).length};
+          } catch (e) { return {error: String(e)}; }
+        }""")
+        print("  " + label + " script fetch: " + str(r)[:200])
+    except Exception as ex:
+        print("  " + label + " script fetch err: " + str(ex)[:120])
+
+
 def get_turnstile_token(attempts=3):
     """用 Patchright 打开 coalbyte.com 渲染 Turnstile 拿到 token（带重试）。"""
     try:
@@ -403,16 +432,7 @@ def get_turnstile_token(attempts=3):
 
     sitekey = discover_sitekey()
     print("turnstile sitekey " + sitekey)
-    proxy_cfg = None
-    if IS_PROXY and PROXY_SERVER:
-        parsed = _parse_proxy(PROXY_SERVER)
-        if parsed:
-            scheme, host, port, user, pwd = parsed
-            scheme = "socks5" if scheme == "socks5h" else scheme
-            proxy_cfg = {"server": scheme + "://" + host + ":" + str(port)}
-            if user:
-                proxy_cfg["username"] = user
-                proxy_cfg["password"] = pwd
+    proxy_cfg = _turnstile_proxy_cfg()
     args = [
         "--no-sandbox",
         "--disable-dev-shm-usage",
@@ -430,8 +450,17 @@ def get_turnstile_token(attempts=3):
             )
             page = ctx.new_page()
             try:
+                # Page level proxy routing: external JS from Cloudflare must go
+                # through the same exit IP as coalbyte.com, or Cloudflare 600010.
+                if proxy_cfg:
+                    try:
+                        page.route("https://challenges.cloudflare.com/**",
+                                   lambda route: route.continue_(proxy=proxy_cfg))
+                    except Exception as ex:
+                        print("  route setup err: " + str(ex)[:100])
                 page.goto(BASE + "/en", wait_until="domcontentloaded", timeout=60000)
                 page.wait_for_timeout(2000)
+                _probe_turnstile_api(page, "before render")
                 page.evaluate(TURNSTILE_JS, sitekey)
                 # Turnstile renders a cross-origin iframe inside the host; the real
                 # checkbox lives there, not in the host div.
@@ -492,6 +521,7 @@ def get_turnstile_token(attempts=3):
                 if token:
                     print("turnstile token ok len=" + str(len(token)))
                     return token
+                _probe_turnstile_api(page, "after render")
                 try:
                     page.screenshot(path="turnstile_failed.png")
                 except Exception:
