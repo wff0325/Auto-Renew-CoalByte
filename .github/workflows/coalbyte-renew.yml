@@ -1,8 +1,8 @@
 name: Auto Renew CoalByte
 
 on:
-  schedule:
-    - cron: '0 */6 * * *'   # 每 6 小时跑一次：自动签到 + 领任务 + 到阈值时自动续期
+  #schedule:
+    #- cron: '0 */6 * * *'   # 每 6 小时跑一次：自动签到 + 领任务 + 到阈值时自动续期
   workflow_dispatch:        # 手动触发
     inputs:
       force_renew:
