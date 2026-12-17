@@ -30,8 +30,16 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y xvfb libnss3 libatk-bridge2.0-0 libgtk-3-0
           pip install PySocks patchright requests[socks]
-          # 用真 Chrome（patchright + chrome channel 指纹最好，参考 katabump-Renewal）
-          python -m patchright install --with-deps chrome || sudo npx -y playwright install-deps chrome
+
+      - name: 🌐 装真 Chrome（patchright + chrome channel 指纹最好）
+        run: |
+          python -m patchright install --with-deps chrome || true
+          if ! command -v google-chrome >/dev/null 2>&1; then
+            echo "patchright 没装上 chrome，改用官方 deb 包"
+            curl -sSL -o chrome.deb https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
+            sudo apt-get install -y ./chrome.deb
+          fi
+          google-chrome --version
 
       # ⭐ 用自己的节点做出口 IP（机房 IP 会被 Turnstile 判 bot 600010）
       # secrets.VLESS_LINK 支持 vless / vmess / trojan / hysteria2 / tuic
