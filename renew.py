@@ -19,6 +19,8 @@
   CB_SKIP_RENEW             true 时跳过续期（默认 false）
   CB_BROWSER                false 时不用浏览器过 Turnstile（默认 true）
   CB_HEADLESS               true 时无头运行（默认 false，配合 xvfb-run）
+  CB_BROWSER_CHANNEL        chrome / msedge，用系统浏览器过 Turnstile（默认自动探测）
+  CB_TURNSTILE_TIMEOUT      等待 Turnstile token 的秒数（默认 120）
   CB_TURNSTILE_SITEKEY      覆盖站点 sitekey（默认运行时从站点 bundle 抓）
   CB_SUPABASE_URL / CB_SUPABASE_KEY  覆盖自动发现的 Supabase 配置
   IS_PROXY / PROXY_SERVER   setup_proxy.sh 写入的本地代理
@@ -430,6 +432,27 @@ def _probe_turnstile_api(page, label):
         print("  " + label + " script fetch err: " + str(ex)[:120])
 
 
+def _detect_channel():
+    """优先用系统装的 Chrome / Edge（patchright + 真 Chrome 指纹最容易过 Turnstile）。"""
+    ch = (os.environ.get("CB_BROWSER_CHANNEL") or "").strip()
+    if ch:
+        return ch
+    import shutil
+    if sys.platform == "win32":
+        for name, paths in (
+            ("msedge", [r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"]),
+            ("chrome", [r"C:\Program Files\Google\Chrome\Application\chrome.exe"]),
+        ):
+            if any(os.path.exists(pth) for pth in paths):
+                return name
+        return None
+    if shutil.which("google-chrome") or shutil.which("google-chrome-stable"):
+        return "chrome"
+    if shutil.which("microsoft-edge"):
+        return "msedge"
+    return "chrome"
+
+
 def get_turnstile_token(attempts=3):
     """用 Patchright 打开 coalbyte.com 渲染 Turnstile 拿到 token（带重试）。"""
     try:
@@ -440,29 +463,43 @@ def get_turnstile_token(attempts=3):
     sitekey = discover_sitekey()
     print("turnstile sitekey " + sitekey)
     proxy_cfg = _turnstile_proxy_cfg()
+    channel = _detect_channel()
+    wait_sec = int(os.environ.get("CB_TURNSTILE_TIMEOUT") or 120)
+    print("browser channel=" + str(channel) + " wait=" + str(wait_sec) + "s proxy=" + str(proxy_cfg))
     args = [
         "--no-sandbox",
         "--disable-dev-shm-usage",
         "--disable-blink-features=AutomationControlled",
-        "--window-size=1366,850",
+        "--disable-infobars",
+        "--window-size=1440,900",
     ]
     last_err = ""
     for attempt in range(1, attempts + 1):
         print("turnstile attempt " + str(attempt) + "/" + str(attempts) + " headless=" + str(HEADLESS))
         with sync_playwright() as p:
-            browser = p.chromium.launch(headless=HEADLESS, args=args, proxy=proxy_cfg)
+            browser = None
+            if channel:
+                try:
+                    browser = p.chromium.launch(channel=channel, headless=HEADLESS,
+                                                args=args, proxy=proxy_cfg)
+                except Exception as ex:
+                    print("  launch channel=" + channel + " failed: " + str(ex)[:120])
+                    browser = None
+            if browser is None:
+                browser = p.chromium.launch(headless=HEADLESS, args=args, proxy=proxy_cfg)
             ctx = browser.new_context(
                 locale="en-US", timezone_id="Europe/Bucharest",
-                viewport={"width": 1366, "height": 850},
+                viewport={"width": 1440, "height": 900},
+                proxy=proxy_cfg,
             )
             page = ctx.new_page()
             try:
                 page.goto(BASE + "/en", wait_until="domcontentloaded", timeout=60000)
-                page.wait_for_timeout(2000)
+                page.wait_for_timeout(3000)
                 _probe_turnstile_api(page, "before render")
                 page.evaluate(TURNSTILE_JS, sitekey)
 
-                deadline = time.time() + 90
+                deadline = time.time() + wait_sec
                 last_click = 0
                 token = ""
                 last_state = ""
