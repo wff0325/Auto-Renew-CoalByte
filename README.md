@@ -6,9 +6,22 @@ CoalByte 免费服务器自动签到 / 领任务（每天自动赚 Credits）+ �
 
 - 现在续期只能走官方接口 `POST /api/pelican/renew`：**每次扣 25 Credits，把到期时间设为「当前时间 + 5 天」**（不是叠加），并且**强制 Cloudflare Turnstile 人机校验**（服务端调用 siteverify，假 token 返回 403 `invalid-input-response`）。
 - 旧版直写 Supabase 表的路子已彻底失效：表改名为 `server_renewals_2`，而且站点接口不读这张表，写进去到期时间也不变。
-- Turnstile 能不能过**取决于出口 IP**：GitHub Actions / 数据中心 IP 一律 `600010`；**本机家宽 IP + Patchright 隐身 Chromium 实测可以过并成功续期**。所以自动续期放在本机跑（见下一节）。
+- Turnstile 能不能过**取决于出口 IP + 浏览器指纹**。两个坑都踩过：
+  1. **出口 IP**：GitHub Actions 默认的机房 IP 一律 `600010`，必须在 workflow 里挂一个自己的节点（`VLESS_LINK` + sing-box），让出口 IP 变成节点 IP。
+  2. **启动参数**：patchright 的隐身效果靠它默认的启动参数，自己再传 `--no-sandbox` / `--disable-blink-features=AutomationControlled` 会把指纹改坏，照样 `600010`。只留 `--disable-infobars`、用 `channel="chrome"` 就过了。
+- **GitHub Actions 上已跑通并成功续期**（2026-12-17 实测：出口 IP `178.130.53.70`，token 794 字节，`+5 天 / 25 Credits`，余额 158 → 133）。本地家宽 IP 同样能过。
 
-## 推荐：本机运行（任务 + 自动续期，全自动）
+## 方案 A：GitHub Actions（全自动，无需开电脑）
+
+`.github/workflows/coalbyte-renew.yml`，每 6 小时跑一次：签到 + 领任务 + 剩余 ≤ 36 小时时自动续期；手动 `Run workflow` 勾 `force_renew` 可无视阈值立即续。
+
+需要的 Secrets：`CB_SERVER_ID`、`CB_EMAIL`、`CB_PASSWORD`、`VLESS_LINK`（代理节点，支持 vless / vmess / trojan / hysteria2 / tuic），可选 `TG_BOT_TOKEN`、`TG_CHAT_ID`。
+
+可调仓库 Variables：`CB_RENEW_THRESHOLD_HOURS`（默认 36）。想多留缓冲就调大，想省 Credits 就调小。
+
+代理是 `singbox_config.py` 把分享链接转成 sing-box 配置，起 `127.0.0.1:1080` 的 mixed 入口，Python 和浏览器都走它。
+
+## 方案 B：本机运行（任务 + 自动续期，全自动）
 
 续期接口强制 Cloudflare Turnstile：**GitHub Actions 的机房 IP 会被判 bot（600010）**，本机家宽 IP + `patchright` 隐身浏览器可以正常过（已实测续期成功：`+5 天 / 25 Credits`）。
 
@@ -62,15 +75,17 @@ install_schedule.bat                # 注册每天 09:00 自动跑（建议管�
 - 命令/脚本：把 `coalbyte_daily.js` 放到青龙 `scripts` 目录下，任务填 `task coalbyte_daily.js` 或直接 `node /ql/scripts/coalbyte_daily.js`（视青龙版本）
 - 定时规则：`15 8 * * *`（每天北京时间 08:15，UTC 00:15，每日任务已重置）
 
-## GitHub Actions（原方案，仍在仓库里）
+## 排障：Turnstile 返回 600010
 
-- 定时每 6 小时跑一次 `renew.py`：只做签到/任务（`CB_SKIP_RENEW=true`，不碰 Turnstile）。
-- 手动 `Run workflow` 勾选 `force_renew` 才会尝试续期；Cloudflare 对 GitHub 机房 IP 一律判 bot（600010），**这条路走不通**，续期请用上面的本机方案。
-- Turnstile 渲染逻辑已修好（Patchright 隔离世界里 `window.turnstile` 不可见，改为用真实 `<script>` 注入主世界 + DOM 传 token），换到能过验证的 IP 后同一份代码就能用。
-- 需要的 Secrets：`CB_SERVER_ID`、`CB_EMAIL`、`CB_PASSWORD`、可选 `TG_BOT_TOKEN`、`TG_CHAT_ID`、`NODE_LINK`。
+按顺序查：
+
+1. `exit ip` 那行是不是节点 IP。还是 GitHub 的机房 IP，就是 sing-box 没起来 / `VLESS_LINK` 不对，看 `singbox.log`。
+2. 节点 IP 本身是机房 IP 也没关系（`178.130.53.70` 就是机房），关键是不能是 **GitHub 自己的** IP 段。
+3. `launched patchright + chrome` 这行有没有。回退到 bundled chromium 通常也还能过，但 Chrome 更稳。
+4. `ua:` 那行别是 `HeadlessChrome`。是的话说明 `CB_HEADLESS` 被设成了 true。
+5. 还是 600010，就换节点——不同 IP 的 Cloudflare 信誉差别很大。
 
 ## 续期策略（为什么手动点一下就够）
 
-- 续期是「当前时间 + 5 天」，所以**等剩余时间快没时再续**最划算（默认提醒阈值 36 小时）。
+- 续期是「当前时间 + 5 天」，所以**等剩余时间快没时再续**最划算（默认阈值 36 小时）。
 - 余额很经花：每天任务大约 +10 ~ +40 Credits（签到 + 三个日常 + Pass 等级奖励 + 广告），而续一次只要 25 Credits / 5 天，基本能自给自足。
-- 步骤：收到提醒（或打开 `https://coalbyte.com/en/dashboard/server`）→ 点 Renew → 过一下 Turnstile → 确认扣 25 Credits，到期时间变成此刻 +5 天。
