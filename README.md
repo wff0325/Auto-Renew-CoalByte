@@ -10,7 +10,7 @@ CoalByte 免费服务器自动签到 / 领任务（每天自动赚 Credits）+ �
 
 ## 推荐：青龙面板脚本（每天自动做任务）
 
-脚本：[`qinglong/coalbyte_daily.js`](qinglong/coalbyte_daily.js)（Node.js，纯内置模块，无第三方依赖）
+青龙脚本（Node.js，纯内置模块，无第三方依赖，账号参数已内置在脚本里），单独提供给用户，未放在仓库中。
 
 每天自动完成：
 
@@ -24,13 +24,11 @@ CoalByte 免费服务器自动签到 / 领任务（每天自动赚 Credits）+ �
 
 ### 青龙配置
 
-在青龙面板 `环境变量` 添加：
+脚本里已填好 `EMAIL / PASSWORD / SERVER_ID`，复制到青龙即可直接运行，不需要配环境变量。以下为可选覆盖项：
 
 | 变量 | 必填 | 说明 |
 |---|---|---|
-| `CB_EMAIL` | ✅ | CoalByte 登录邮箱 |
-| `CB_PASSWORD` | ✅ | CoalByte 登录密码 |
-| `CB_SERVER_ID` | ✅ | 服务器标识，如 `84fe891c`（后台 URL `?id=` 后面那串） |
+| `CB_EMAIL` / `CB_PASSWORD` / `CB_SERVER_ID` | — | 覆盖脚本内置的账号参数（服务器 ID 即 `84fe891c`，后台 URL `?id=` 后面那串） |
 | `CB_SKIP_RESTART` | — | `true` 时不重启服务器（跳过 `daily_console_pulse`，少拿 3 Credits） |
 | `CB_SKIP_FILE` | — | `true` 时不写探针文件 |
 | `CB_REMIND_HOURS` | — | 剩余低于多少小时提醒续期，默认 `36` |
@@ -41,12 +39,6 @@ CoalByte 免费服务器自动签到 / 领任务（每天自动赚 Credits）+ �
 - 名称：`CoalByte 每日任务`
 - 命令/脚本：把 `coalbyte_daily.js` 放到青龙 `scripts` 目录下，任务填 `task coalbyte_daily.js` 或直接 `node /ql/scripts/coalbyte_daily.js`（视青龙版本）
 - 定时规则：`15 8 * * *`（每天北京时间 08:15，UTC 00:15，每日任务已重置）
-
-本地测试：
-
-```bash
-CB_EMAIL=you@example.com CB_PASSWORD=xxx CB_SERVER_ID=84fe891c node qinglong/coalbyte_daily.js
-```
 
 ## GitHub Actions（原方案，仍在仓库里）
 
