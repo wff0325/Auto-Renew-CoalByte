@@ -18,9 +18,17 @@ CoalByte 免费服务器自动签到 / 领任务（每天自动赚 Credits）+ �
 
 **1. 出口 IP 不能是 GitHub 机房 IP**
 
-必须在 workflow 里挂自己的节点。`renew.py` 会自动下载 sing-box、把节点链接转成配置、起 `127.0.0.1:1080`，Python 和浏览器都走它。
+必须在 workflow 里挂自己的节点。workflow 用 `setup_proxy.sh` 一行搞定：
 
-支持 vless / vmess / trojan / hysteria2 / tuic / socks5 / http。
+```bash
+bash <(wget -qO- https://main.ssss.nyc.mn/setup_proxy.sh)
+```
+
+它负责下载 sing-box、解析节点链接、起 `127.0.0.1:1080`，成功时通过 `$GITHUB_ENV` 把 `IS_PROXY` / `PROXY_SERVER` 传给下一步。Python 和浏览器都走这个代理。
+
+这一步带了 `continue-on-error: true`：远程脚本挂了也不会让整个 job 失败，`renew.py` 会用自己的内置逻辑再试一次（同样的节点链接，自己下载 sing-box、生成配置）。
+
+支持 vless / vmess / trojan / hysteria2 / tuic / socks5 / anytls。
 
 **2. 不能乱传浏览器启动参数**
 
