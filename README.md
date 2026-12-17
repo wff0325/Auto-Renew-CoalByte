@@ -1,71 +1,61 @@
 # Auto Renew CoalByte
 
-CoalByte 免费服务器自动续期 + 自动签到 / 领任务。
+CoalByte 免费服务器自动签到 / 领任务（每天自动赚 Credits）+ 续期。
 
-## 为什么旧版失效了
+## 结论先说（2026-12 实测）
 
-1. 旧版直写 Supabase 表 `server_renewals`，站点已改表（`server_renewals` → `server_renewals_2`），旧表直接 `404`。
-2. 更关键：现在续期走官方接口 `POST /api/pelican/renew`，每次 **+5 天、扣 25 Credits**，并强制 **Cloudflare Turnstile** 人机校验。
-   实测直写 `server_renewals_2` 虽然返回 200，但站点接口 `/api/pelican/server`、`/api/pelican/renew` 读到的到期时间不变，**直写数据库已无法真正续期**。
+- 现在续期只能走官方接口 `POST /api/pelican/renew`：**每次扣 25 Credits，把到期时间设为「当前时间 + 5 天」**（不是叠加），并且**强制 Cloudflare Turnstile 人机校验**（服务端调用 siteverify，假 token 返回 403 `invalid-input-response`）。
+- 旧版直写 Supabase 表的路子已彻底失效：表改名为 `server_renewals_2`，而且站点接口不读这张表，写进去到期时间也不变。
+- Turnstile 是给「真人点按钮」用的：自动化浏览器（含 Patchright / 指纹浏览器）实测报 `600010`。**所以推荐方案是：脚本每天自动做任务攒 Credits，到期前脚本提醒，你自己到网页点一下续期（约 2 秒）。**
 
-## 现在的方案
+## 推荐：青龙面板脚本（每天自动做任务）
 
-`renew.py` 用**邮箱 + 密码**登录 Supabase（拿到 `access_token`），全程走官方 API：
+脚本：[`qinglong/coalbyte_daily.js`](qinglong/coalbyte_daily.js)（Node.js，纯内置模块，无第三方依赖）
 
-### 1) 自动签到 / 任务（每次运行都做）
+每天自动完成：
 
-- 每日签到：`POST /api/quests/claim {"action":"checkin"}`（7 天循环，第 7 天 +20）
-- `daily_console_pulse`：`POST /api/pelican/power {"signal":"restart"}` 重启服务器触发，然后领取 +3
-- `daily_file_work`：`POST /api/pelican/files` 写探针文件 `/.coalbyte_quest_probe.txt` 触发，然后领取 +3
-- 领取所有 `claimable` 的任务奖励（含 Telegram 广告任务 `daily_ad_combo` +5、`daily_super_bonus` +8，你在 TG Mini App 看完广告后脚本会自动领）
-- 自动领取 CoalByte Pass 所有可领等级奖励（XP 来自签到 + 任务）
+1. 邮箱密码登录（Supabase `token?grant_type=password`）
+2. 每日签到 `POST /api/quests/claim {"action":"checkin"}`（7 天循环，第 7 天 +20）
+3. `daily_console_pulse`：`POST /api/pelican/power {"signal":"restart"}` 重启服务器触发（+3，服务器会离线约 30–60 秒后自动恢复）
+4. `daily_file_work`：`POST /api/pelican/files` 写探针文件 `/.coalbyte_quest_probe.txt` 触发（+3）
+5. 领取所有 `claimable` 任务奖励（含 `daily_ad_combo` +5、`daily_super_bonus` +8，在 Telegram 里看完广告后下次运行自动领）
+6. 领取 CoalByte Pass 所有可领等级奖励（+10 / +12 等）
+7. 查询续期状态：剩余 ≤ 36 小时时在日志 / Telegram 里提醒你「去网页手动续期」
 
-### 2) 续期（剩余时间 ≤ 阈值且余额 ≥ 25 时）
+### 青龙配置
 
-- 默认阈值 `CB_RENEW_THRESHOLD_HOURS=36`（剩余 36 小时内才续，避免提前续期浪费剩余天数）
-- 用 **Patchright**（隐身 Chromium，`xvfb-run` 有头模式）打开 `coalbyte.com`，渲染站点同款 Turnstile（sitekey 运行时从站点 bundle 抓取），拿到 token
-- `POST /api/pelican/renew` 带上 `Authorization: Bearer <access_token>` + `turnstileToken` 完成续期（+5 天 / 25 Credits）
-- 续期后再次查询 `/api/pelican/renew` 确认到期时间
+在青龙面板 `环境变量` 添加：
 
-### 3) Telegram 通知（可选）
-
-每次运行把「签到/任务收益、余额、续期结果、到期时间」发到 TG。
-
-## 配置
-
-在 `Settings → Secrets and variables → Actions` 添加：
-
-| Secret | 值 |
-|---|---|
-| `CB_SERVER_ID` | 详情页 `coalbyte.com/en/dashboard/server?id=` 后面那 8 位，如 `84fe891c` |
-| `CB_EMAIL` | 注册邮箱 |
-| `CB_PASSWORD` | 账号密码 |
-| `TG_BOT_TOKEN` | Telegram Bot Token（可选，留空不发通知） |
-| `TG_CHAT_ID` | Telegram Chat ID（可选） |
-| `NODE_LINK` | 可选节点（bot-hosting 同款），setup_proxy.sh 起本地代理；不填则直连 |
-
-可选变量（`Settings → Variables` 或环境变量）：
-
-| 变量 | 默认 | 说明 |
+| 变量 | 必填 | 说明 |
 |---|---|---|
-| `CB_RENEW_THRESHOLD_HOURS` | `36` | 剩余低于多少小时才续期 |
-| `CB_SKIP_QUESTS` | `false` | 跳过任务 |
-| `CB_SKIP_RENEW` | `false` | 跳过续期 |
-| `CB_BROWSER` | `true` | `false` 时不启动浏览器（无法过 Turnstile） |
-| `CB_HEADLESS` | `false` | `true` 时无头运行（建议配合 xvfb 保持 `false`） |
-| `CB_TURNSTILE_SITEKEY` | 自动抓取 | 覆盖 Turnstile sitekey |
-| `CB_SUPABASE_URL` / `CB_SUPABASE_KEY` | 自动抓取 | 覆盖 Supabase 配置 |
-| `CB_REFRESH_TOKEN` | — | 不想用密码时可填 Supabase refresh token 代替 `CB_PASSWORD` |
+| `CB_EMAIL` | ✅ | CoalByte 登录邮箱 |
+| `CB_PASSWORD` | ✅ | CoalByte 登录密码 |
+| `CB_SERVER_ID` | ✅ | 服务器标识，如 `84fe891c`（后台 URL `?id=` 后面那串） |
+| `CB_SKIP_RESTART` | — | `true` 时不重启服务器（跳过 `daily_console_pulse`，少拿 3 Credits） |
+| `CB_SKIP_FILE` | — | `true` 时不写探针文件 |
+| `CB_REMIND_HOURS` | — | 剩余低于多少小时提醒续期，默认 `36` |
+| `CB_TG_BOT_TOKEN` / `CB_TG_CHAT_ID` | — | 可选，Telegram 通知（也认 `TG_BOT_TOKEN` / `TG_CHAT_ID`） |
 
-## 运行
+青龙 `定时任务` 新建：
 
-- 自动：每 6 小时一次（UTC 0/6/12/18 点）
-- 手动：Actions → `Auto Renew CoalByte` → `Run workflow`
+- 名称：`CoalByte 每日任务`
+- 命令/脚本：把 `coalbyte_daily.js` 放到青龙 `scripts` 目录下，任务填 `task coalbyte_daily.js` 或直接 `node /ql/scripts/coalbyte_daily.js`（视青龙版本）
+- 定时规则：`15 8 * * *`（每天北京时间 08:15，UTC 00:15，每日任务已重置）
 
-本地：
+本地测试：
 
 ```bash
-CB_SERVER_ID=84fe891c CB_EMAIL=xxx CB_PASSWORD=xxx python renew.py
+CB_EMAIL=you@example.com CB_PASSWORD=xxx CB_SERVER_ID=84fe891c node qinglong/coalbyte_daily.js
 ```
 
-依赖：`PySocks`、`patchright`（`python -m patchright install chromium`）。没有浏览器环境时加 `CB_SKIP_RENEW=true` 只跑签到任务。
+## GitHub Actions（原方案，仍在仓库里）
+
+- 定时每 6 小时跑一次 `renew.py`：只做签到/任务（`CB_SKIP_RENEW=true`，不碰 Turnstile）。
+- 手动 `Run workflow` 勾选 `force_renew` 才会尝试 Patchright 过 Turnstile 续期；Cloudflare 对数据中心 IP / 自动化浏览器基本都会拦（600010），失败会在日志与 TG 里提示。
+- 需要的 Secrets：`CB_SERVER_ID`、`CB_EMAIL`、`CB_PASSWORD`、可选 `TG_BOT_TOKEN`、`TG_CHAT_ID`、`NODE_LINK`。
+
+## 续期策略（为什么手动点一下就够）
+
+- 续期是「当前时间 + 5 天」，所以**等剩余时间快没时再续**最划算（默认提醒阈值 36 小时）。
+- 余额很经花：每天任务大约 +10 ~ +40 Credits（签到 + 三个日常 + Pass 等级奖励 + 广告），而续一次只要 25 Credits / 5 天，基本能自给自足。
+- 步骤：收到提醒（或打开 `https://coalbyte.com/en/dashboard/server`）→ 点 Renew → 过一下 Turnstile → 确认扣 25 Credits，到期时间变成此刻 +5 天。
