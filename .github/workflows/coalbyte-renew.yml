@@ -1,8 +1,8 @@
 name: Auto Renew CoalByte
 
 on:
-  #schedule:
-    #- cron: '0 */6 * * *'   # 每 6 小时跑一次：自动签到 + 领任务 + 到阈值时自动续期
+  schedule:
+    - cron: '0 */6 * * *'   # 每 6 小时跑一次：自动签到 + 领任务 + 到阈值时自动续期
   workflow_dispatch:        # 手动触发
     inputs:
       force_renew:
@@ -49,6 +49,8 @@ jobs:
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
           CB_RENEW_THRESHOLD_HOURS: ${{ inputs.force_renew && '999999' || vars.CB_RENEW_THRESHOLD_HOURS || '36' }}
+          # 定时任务只做签到/领奖励，不碰 Turnstile；只有手动触发 force_renew 才尝试续期
+          CB_SKIP_RENEW: ${{ inputs.force_renew && 'false' || 'true' }}
           CB_HEADLESS: 'false'
         run: |
           xvfb-run --auto-servernum --server-args="-screen 0 1440x900x24" \
