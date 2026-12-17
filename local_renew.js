@@ -1,11 +1,17 @@
 // 本地真实续期：登录 -> Turnstile(patchright) -> POST /api/pelican/renew
+// 账号读 config.local.json 或 CB_EMAIL / CB_PASSWORD / CB_SERVER_ID
+const fs = require('fs');
+const path = require('path');
 const { chromium } = require('patchright');
 const BASE = 'https://coalbyte.com';
 const SB = 'https://qkizsksiasriyrifkimk.supabase.co';
 const KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InFraXpza3NpYXNyaXlyaWZraW1rIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODc1MDM3NjEsImV4cCI6MjEwMzA3OTc2MX0.hJSzbl1YtMiaSQr0lKc5pS-ey6eomF9nirpPfZF9qLc';
-const EMAIL = '23589@431234.xyz';
-const PASSWORD = '9op0(OP)';
-const SID = '84fe891c';
+let CONF = {};
+try { CONF = JSON.parse(fs.readFileSync(path.join(__dirname, 'config.local.json'), 'utf8')); } catch (e) {}
+const EMAIL = (process.env.CB_EMAIL || CONF.email || '').trim();
+const PASSWORD = process.env.CB_PASSWORD || CONF.password || '';
+const SID = (process.env.CB_SERVER_ID || CONF.serverId || '').trim();
+if (!EMAIL || !PASSWORD || !SID) { console.error('缺少账号配置：config.local.json 或 CB_EMAIL/CB_PASSWORD/CB_SERVER_ID'); process.exit(2); }
 const SITEKEY = '0x4AAAAAAGUbJl92hTccKCV2';
 const DRY = process.env.DRY === '1';
 
