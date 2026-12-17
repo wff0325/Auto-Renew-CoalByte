@@ -2,13 +2,8 @@ name: Auto Renew CoalByte
 
 on:
   schedule:
-    - cron: '0 */6 * * *'   # 每 6 小时跑一次：自动签到 + 领任务 + 到阈值时自动续期
-  workflow_dispatch:        # 手动触发
-    inputs:
-      force_renew:
-        description: '强制续期（忽略剩余时间阈值，立即扣 25 Credits 续 5 天）'
-        type: boolean
-        default: false
+    - cron: '0 */6 * * *'   # 每 6 小时跑一次：签到 + 领任务 + 剩余 ≤36h 时自动续期
+  workflow_dispatch:        # 手动触发（同样只在剩余 ≤36h 时才续期）
 
 permissions:
   actions: write
@@ -69,8 +64,8 @@ jobs:
           CB_PASSWORD: ${{ secrets.CB_PASSWORD }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
-          CB_RENEW_THRESHOLD_HOURS: ${{ inputs.force_renew && '999999' || vars.CB_RENEW_THRESHOLD_HOURS || '36' }}
-          # 定时任务也会在剩余时间低于阈值时自动续期；手动 force_renew 则无视阈值立即续
+          # 只有剩余时间 ≤36 小时才会续期（renew.py 里判断），否则跳过、不扣 Credits
+          CB_RENEW_THRESHOLD_HOURS: '36'
           CB_SKIP_RENEW: 'false'
           CB_HEADLESS: 'false'
           CB_BROWSER_CHANNEL: 'chrome'
