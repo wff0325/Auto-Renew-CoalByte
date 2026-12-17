@@ -23,20 +23,29 @@
   CB_TURNSTILE_TIMEOUT      等待 Turnstile token 的秒数（默认 120）
   CB_TURNSTILE_SITEKEY      覆盖站点 sitekey（默认运行时从站点 bundle 抓）
   CB_SUPABASE_URL / CB_SUPABASE_KEY  覆盖自动发现的 Supabase 配置
-  IS_PROXY / PROXY_SERVER   setup_proxy.sh 写入的本地代理
+  NODE_LINK / VLESS_LINK    代理分享链接（vless/vmess/trojan/hysteria2/tuic/socks5/http）。
+                            设了就自动下载 sing-box、生成配置并起 127.0.0.1:1080
+  IS_PROXY / PROXY_SERVER   已经起好的本地代理
   CB_PROXY                  直接指定代理，如 socks5://127.0.0.1:1080
+  CB_NO_PROXY_SETUP         true 时不自动下载/启动 sing-box
   TG_BOT_TOKEN / TG_CHAT_ID Telegram 通知
 """
 
+import base64
 import json
 import os
+import platform
 import re
+import shutil
+import socket
+import subprocess
 import sys
+import tarfile
 import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
-from urllib.parse import quote
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 BASE = "https://coalbyte.com"
 PAGE_PATH = "/en/dashboard/server"
@@ -70,9 +79,297 @@ PROXY_SERVER = (os.environ.get("CB_PROXY") or os.environ.get("PROXY_SERVER") or 
 if PROXY_SERVER and not IS_PROXY:
     IS_PROXY = True
 
+NODE_LINK = ""
+for _k in ("NODE_LINK", "VLESS_LINK", "CB_VLESS", "PROXY_LINK"):
+    _v = (os.environ.get(_k) or "").strip()
+    if "://" in _v:
+        NODE_LINK = _v
+        break
+NO_PROXY_SETUP = (os.environ.get("CB_NO_PROXY_SETUP") or "false").lower() == "true"
+PROXY_PORT = int(os.environ.get("CB_PROXY_PORT") or "1080")
+
 TG_TOKEN = os.environ.get("TG_BOT_TOKEN", "")
 TG_CHAT = os.environ.get("TG_CHAT_ID", "")
 BJ = timezone(timedelta(hours=8))
+
+
+# --------------------------------------------------------------------------
+# sing-box：节点链接 -> 本地 mixed 代理（默认 127.0.0.1:1080）
+# --------------------------------------------------------------------------
+SB_FALLBACK_VERSION = "1.14.9"
+
+
+def _q1(q, *names, default=""):
+    for n in names:
+        if q.get(n):
+            return q[n][0]
+    return default
+
+
+def _tls_cfg(q, default_sni=""):
+    tls = {"enabled": True, "server_name": _q1(q, "sni", "peer", "host", default=default_sni)}
+    fp = _q1(q, "fp")
+    if fp:
+        tls["utls"] = {"enabled": True, "fingerprint": fp}
+    alpn = _q1(q, "alpn")
+    if alpn:
+        tls["alpn"] = alpn.split(",")
+    if _q1(q, "security") == "reality":
+        tls["reality"] = {"enabled": True,
+                          "public_key": _q1(q, "pbk"),
+                          "short_id": _q1(q, "sid")}
+    if _q1(q, "allowInsecure", "insecure"):
+        tls["insecure"] = True
+    return tls
+
+
+def _transport_cfg(q, net):
+    if net == "ws":
+        path = _q1(q, "path", default="/")
+        max_early = 0
+        if "ed=" in path:
+            path, _, ed = path.partition("ed=")
+            path = path.rstrip("?&")
+            try:
+                max_early = int(ed.split("&")[0] or 0)
+            except ValueError:
+                max_early = 0
+        ws = {"type": "ws", "path": path or "/"}
+        host = _q1(q, "host")
+        if host:
+            ws["headers"] = {"Host": host}
+        if max_early:
+            ws["max_early_data"] = max_early
+            ws["early_data_header_name"] = "Sec-WebSocket-Protocol"
+        return ws
+    if net == "grpc":
+        return {"type": "grpc", "service_name": _q1(q, "serviceName")}
+    if net in ("httpupgrade", "http-upgrade"):
+        t = {"type": "httpupgrade", "path": _q1(q, "path", default="/")}
+        host = _q1(q, "host")
+        if host:
+            t["host"] = host
+        return t
+    if net == "http":
+        return {"type": "http", "path": _q1(q, "path", default="/")}
+    if net in ("", "tcp", "none"):
+        return None
+    raise RuntimeError("不支持的传输类型: " + net)
+
+
+def node_to_outbound(link, tag="proxy"):
+    """把代理分享链接转成 sing-box outbound 字典。"""
+    scheme = link.split("://", 1)[0].lower()
+    body = link.split("://", 1)[1]
+
+    if scheme == "vmess":
+        raw = body.split("#")[0]
+        raw += "=" * (-len(raw) % 4)
+        try:
+            info = json.loads(base64.b64decode(raw).decode("utf-8"))
+        except Exception as ex:
+            raise RuntimeError("vmess 链接解析失败: " + str(ex))
+        ob = {"type": "vmess", "tag": tag,
+              "server": info.get("add", ""),
+              "server_port": int(info.get("port") or 443),
+              "uuid": info.get("id", ""),
+              "security": info.get("scy") or "auto",
+              "alter_id": int(info.get("aid") or 0)}
+        if str(info.get("tls", "")).lower() in ("tls", "reality"):
+            ob["tls"] = {"enabled": True,
+                         "server_name": info.get("sni") or info.get("host") or info.get("add")}
+        net = (info.get("net") or "").lower()
+        if net == "ws":
+            ws = {"type": "ws", "path": info.get("path") or "/"}
+            if info.get("host"):
+                ws["headers"] = {"Host": info["host"]}
+            ob["transport"] = ws
+        elif net == "grpc":
+            ob["transport"] = {"type": "grpc", "service_name": info.get("path") or ""}
+        return ob
+
+    u = urlparse(link)
+    q = parse_qs(u.query, keep_blank_values=True)
+    net = _q1(q, "type", "obfs", default="tcp")
+    host = u.hostname or ""
+    port = u.port or 443
+
+    if scheme == "vless":
+        ob = {"type": "vless", "tag": tag, "server": host, "server_port": port,
+              "uuid": unquote(u.username or "")}
+        flow = _q1(q, "flow")
+        if flow:
+            ob["flow"] = flow
+        if _q1(q, "security") in ("tls", "reality") or _q1(q, "sni"):
+            ob["tls"] = _tls_cfg(q, host)
+        tr = _transport_cfg(q, net)
+        if tr:
+            ob["transport"] = tr
+        return ob
+
+    if scheme == "trojan":
+        ob = {"type": "trojan", "tag": tag, "server": host, "server_port": port,
+              "password": unquote(u.username or "")}
+        if _q1(q, "security", default="tls") in ("tls", "reality"):
+            ob["tls"] = _tls_cfg(q, host)
+        tr = _transport_cfg(q, net)
+        if tr:
+            ob["transport"] = tr
+        return ob
+
+    if scheme in ("hysteria2", "hy2"):
+        password = unquote(u.username or "")
+        if u.password:
+            password += ":" + unquote(u.password)
+        tls = _tls_cfg(q, _q1(q, "sni", default=host))
+        tls["enabled"] = True
+        if not tls.get("server_name"):
+            tls["server_name"] = host
+        tls.pop("utls", None)
+        tls.pop("reality", None)
+        ob = {"type": "hysteria2", "tag": tag, "server": host, "server_port": port,
+              "password": password, "tls": tls}
+        if _q1(q, "obfs"):
+            ob["obfs"] = {"type": _q1(q, "obfs"),
+                          "password": _q1(q, "obfs-password", "obfs_password")}
+        return ob
+
+    if scheme == "tuic":
+        ob = {"type": "tuic", "tag": tag, "server": host, "server_port": port,
+              "uuid": unquote(u.username or ""),
+              "password": unquote(u.password or ""),
+              "tls": {"enabled": True,
+                      "server_name": _q1(q, "sni", default=host),
+                      "alpn": (_q1(q, "alpn", default="h3") or "h3").split(",")}}
+        if _q1(q, "allowInsecure", "insecure"):
+            ob["tls"]["insecure"] = True
+        return ob
+
+    if scheme in ("socks5", "socks", "socks5h"):
+        return {"type": "socks", "tag": tag, "server": host, "server_port": port,
+                "version": "5",
+                "username": unquote(u.username or ""),
+                "password": unquote(u.password or "")}
+
+    if scheme in ("http", "https"):
+        return {"type": "http", "tag": tag, "server": host, "server_port": port,
+                "username": unquote(u.username or ""),
+                "password": unquote(u.password or "")}
+
+    raise RuntimeError("不支持的协议: " + scheme)
+
+
+def _http_get(url, timeout=60):
+    req = urllib.request.Request(url, headers={"User-Agent": UA})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read()
+
+
+def ensure_singbox():
+    """下载 sing-box 到当前目录（已存在就复用）。返回可执行文件路径。"""
+    exe = os.path.join(os.getcwd(), "sing-box.exe" if sys.platform == "win32" else "sing-box")
+    if os.path.exists(exe) and os.access(exe, os.X_OK):
+        return exe
+
+    arch = {"x86_64": "amd64", "AMD64": "amd64", "aarch64": "arm64",
+            "arm64": "arm64", "i386": "386", "i686": "386"}.get(platform.machine(), "amd64")
+    # 版本探测失败（GitHub API 限流）就用兜底版本，别让整个流程挂掉
+    ver = ""
+    try:
+        j = json.loads(_http_get(
+            "https://api.github.com/repos/SagerNet/sing-box/releases/latest", timeout=30))
+        ver = str(j.get("tag_name") or "").lstrip("v")
+    except Exception as ex:
+        print("sing-box 版本探测失败: " + str(ex)[:80])
+    if not re.match(r"^\d+\.\d+\.\d+$", ver):
+        ver = SB_FALLBACK_VERSION
+        print("sing-box 用兜底版本 v" + ver)
+
+    name = "sing-box-" + ver + "-linux-" + arch
+    url = "https://github.com/SagerNet/sing-box/releases/download/v" + ver + "/" + name + ".tar.gz"
+    tmp = os.path.join(os.getcwd(), "sing-box.tar.gz")
+    for try_no in range(1, 4):
+        try:
+            print("下载 sing-box v" + ver + " (第 " + str(try_no) + " 次)")
+            with open(tmp, "wb") as f:
+                f.write(_http_get(url, timeout=180))
+            if tarfile.is_tarfile(tmp):
+                break
+            print("  不是有效压缩包，重试")
+        except Exception as ex:
+            print("  下载失败: " + str(ex)[:120])
+        time.sleep(3)
+    else:
+        raise RuntimeError("sing-box 下载失败，无法获取代理")
+
+    with tarfile.open(tmp, "r:gz") as tf:
+        member = next((m for m in tf.getmembers()
+                       if m.name.endswith("/sing-box") or m.name == "sing-box"), None)
+        if member is None:
+            raise RuntimeError("压缩包里没有 sing-box")
+        src = tf.extractfile(member)
+        with open(exe, "wb") as f:
+            shutil.copyfileobj(src, f)
+    os.chmod(exe, 0o755)
+    os.remove(tmp)
+    return exe
+
+
+def setup_proxy_from_node():
+    """用 NODE_LINK 起本地 sing-box，成功后设置 IS_PROXY / PROXY_SERVER。"""
+    global IS_PROXY, PROXY_SERVER
+    if IS_PROXY and PROXY_SERVER:
+        return True
+    if not NODE_LINK or NO_PROXY_SETUP:
+        return False
+
+    try:
+        ob = node_to_outbound(NODE_LINK)
+        for k in ("username", "password"):
+            if k in ob and not ob[k]:
+                ob.pop(k)
+        cfg = {
+            "log": {"level": "warn"},
+            "inbounds": [{"type": "mixed", "tag": "mixed-in",
+                          "listen": "127.0.0.1", "listen_port": PROXY_PORT}],
+            "outbounds": [ob, {"type": "direct", "tag": "direct"}],
+            "route": {"final": ob["tag"]},
+        }
+        cfg_path = os.path.join(os.getcwd(), "sing-box-config.json")
+        with open(cfg_path, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+        print("节点: " + ob["type"] + " " + str(ob.get("server")) + ":" + str(ob.get("server_port")))
+
+        exe = ensure_singbox()
+        log_path = os.path.join(os.getcwd(), "sing-box.log")
+        log_f = open(log_path, "wb")
+        proc = subprocess.Popen([exe, "run", "-c", cfg_path],
+                                stdout=log_f, stderr=subprocess.STDOUT)
+        PROXY_SERVER = "socks5://127.0.0.1:" + str(PROXY_PORT)
+        for i in range(1, 16):
+            time.sleep(1)
+            try:
+                s = socket.create_connection(("127.0.0.1", PROXY_PORT), timeout=2)
+                s.close()
+                IS_PROXY = True
+                print("代理已就绪 " + PROXY_SERVER + " (pid " + str(proc.pid) + ")")
+                return True
+            except OSError:
+                if proc.poll() is not None:
+                    break
+        print("sing-box 启动失败，日志：")
+        try:
+            with open(log_path, "r", encoding="utf-8", errors="replace") as f:
+                print(f.read()[-1500:])
+        except Exception:
+            pass
+        try:
+            proc.kill()
+        except Exception:
+            pass
+    except Exception as ex:
+        print("代理设置失败: " + type(ex).__name__ + " " + str(ex)[:200])
+    return False
 
 
 # --------------------------------------------------------------------------
@@ -606,12 +903,16 @@ def tg_send(text):
 
 
 def main():
+    global OPENER
     if not SERVER_ID or not EMAIL:
         print("FAILED CB_SERVER_ID / CB_EMAIL not set")
         return 1
     if not PASSWORD and not REFRESH_TOKEN:
         print("FAILED CB_PASSWORD (or CB_REFRESH_TOKEN) not set")
         return 1
+    # 有节点链接就先起本地 sing-box，再重建 OPENER 走代理
+    if setup_proxy_from_node():
+        OPENER = build_opener()
     print_exit_ip()
 
     sb_url, sb_key = discover_supabase()
