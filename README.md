@@ -13,7 +13,7 @@ CoalByte 免费服务器自动签到 / 领任务（每天自动赚 Credits）+ �
 
 ## 方案 A：GitHub Actions（全自动，无需开电脑）
 
-`.github/workflows/coalbyte-renew.yml`，每 6 小时跑一次：签到 + 领任务 + 剩余 ≤ 36 小时时自动续期；手动 `Run workflow` 勾 `force_renew` 可无视阈值立即续。
+`.github/workflows/coalbyte-renew.yml`，每 6 小时跑一次：签到 + 领任务 + **剩余 ≤ 36 小时才自动续期**（不到 36 小时就跳过，不扣 Credits）。手动 `Run workflow` 走的是同一套逻辑，同样只在 ≤36h 时续。
 
 需要的 Secrets：`CB_SERVER_ID`、`CB_EMAIL`、`CB_PASSWORD`、`VLESS_LINK`（代理节点，支持 vless / vmess / trojan / hysteria2 / tuic），可选 `TG_BOT_TOKEN`、`TG_CHAT_ID`。
 
@@ -37,7 +37,7 @@ node run_local.js --force           # 测真续期（会扣 25 Credits）
 install_schedule.bat                # 注册每天 09:00 自动跑（建议管理员运行）
 ```
 
-`run_local.js` 会：登录 → 签到 → 重启服务器触发 `daily_console_pulse` → 写探针文件触发 `daily_file_work` → 领所有奖励 → 剩余 ≤ `CB_RENEW_THRESHOLD_HOURS`（默认 **72** 小时）且余额 ≥ 25 时自动过 Turnstile 续期 +5 天。日志在 `logs/coalbyte-YYYY-MM-DD.log`。
+`run_local.js` 会：登录 → 签到 → 重启服务器触发 `daily_console_pulse` → 写探针文件触发 `daily_file_work` → 领所有奖励 → 剩余 ≤ `CB_RENEW_THRESHOLD_HOURS`（默认 **36** 小时）且余额 ≥ 25 时自动过 Turnstile 续期 +5 天。日志在 `logs/coalbyte-YYYY-MM-DD.log`。
 
 可用环境变量：`CB_EMAIL`、`CB_PASSWORD`、`CB_SERVER_ID`、`CB_RENEW_THRESHOLD_HOURS`、`CB_TG_BOT_TOKEN` / `CB_TG_CHAT_ID`（Telegram 通知）。
 
