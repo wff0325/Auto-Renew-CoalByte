@@ -238,8 +238,10 @@ async function getTurnstileToken(attempts = 3) {
   let lastErr = '';
   for (let attempt = 1; attempt <= attempts; attempt++) {
     log('turnstile attempt ' + attempt + '/' + attempts);
-    const browser = await chromium.launch({ headless: process.env.CB_HEADLESS === 'true', args: ['--disable-dev-shm-usage', '--window-size=1366,850'] });
-    const ctx = await browser.newContext({ locale: 'en-US', viewport: { width: 1366, height: 850 } });
+    // 只留最小参数：patchright 的隐身效果靠它默认参数集合，
+    // 自己再加 --no-sandbox / --disable-blink-features=AutomationControlled 会被 Turnstile 判成自动化（600010）。
+    const browser = await chromium.launch({ headless: process.env.CB_HEADLESS === 'true', args: ['--disable-infobars'] });
+    const ctx = await browser.newContext();
     const page = await ctx.newPage();
     try {
       await page.goto(BASE + '/en', { waitUntil: 'domcontentloaded', timeout: 60000 });
