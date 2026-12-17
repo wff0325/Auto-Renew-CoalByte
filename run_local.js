@@ -10,7 +10,7 @@
  * 功能：
  *   1. 邮箱密码登录
  *   2. 每日签到 + 触发 daily_console_pulse / daily_file_work + 领取所有奖励
- *   3. 剩余时间 <= CB_RENEW_THRESHOLD_HOURS（默认 72 小时）且余额 >= 25 时，
+ *   3. 剩余时间 <= CB_RENEW_THRESHOLD_HOURS（默认 36 小时）且余额 >= 25 时，
  *      用 patchright 隐身 Chromium 过 Turnstile 并调用 /api/pelican/renew（+5 天 / 25 Credits）
  *   4. 日志写 logs/coalbyte-YYYY-MM-DD.log，可选 Telegram 通知
  *
@@ -46,7 +46,7 @@ const BASE = 'https://coalbyte.com';
 const SB_URL = 'https://qkizsksiasriyrifkimk.supabase.co';
 const SB_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InFraXpza3NpYXNyaXlyaWZraW1rIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODc1MDM3NjEsImV4cCI6MjEwMzA3OTc2MX0.hJSzbl1YtMiaSQr0lKc5pS-ey6eomF9nirpPfZF9qLc';
 const SITEKEY = (process.env.CB_TURNSTILE_SITEKEY || '0x4AAAAAAGUbJl92hTccKCV2').trim();
-const THRESHOLD_HOURS = Number(process.env.CB_RENEW_THRESHOLD_HOURS || '72');
+const THRESHOLD_HOURS = Number(process.env.CB_RENEW_THRESHOLD_HOURS || '36');
 const TG_TOKEN = process.env.CB_TG_BOT_TOKEN || process.env.TG_BOT_TOKEN || '';
 const TG_CHAT = process.env.CB_TG_CHAT_ID || process.env.TG_CHAT_ID || '';
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36';
