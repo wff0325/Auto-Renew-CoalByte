@@ -40,7 +40,7 @@ patchright 的隐身效果靠它默认的启动参数集合。自己再传 `--no
 
 | 名称 | 必填 | 说明 |
 | --- | --- | --- |
-| `CB_SERVER_ID` | ✅ | 服务器 ID，如 `84fe891c` |
+| `CB_SERVER_ID` | ✅ | 服务器 ID，如 |
 | `CB_EMAIL` | ✅ | 登录邮箱 |
 | `CB_PASSWORD` | ✅ | 登录密码 |
 | `VLESS_LINK` | 续期需要 | 代理节点分享链接 |
