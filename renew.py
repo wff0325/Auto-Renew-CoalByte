@@ -466,13 +466,10 @@ def get_turnstile_token(attempts=3):
     channel = _detect_channel()
     wait_sec = int(os.environ.get("CB_TURNSTILE_TIMEOUT") or 120)
     print("browser channel=" + str(channel) + " wait=" + str(wait_sec) + "s proxy=" + str(proxy_cfg))
-    args = [
-        "--no-sandbox",
-        "--disable-dev-shm-usage",
-        "--disable-blink-features=AutomationControlled",
-        "--disable-infobars",
-        "--window-size=1440,900",
-    ]
+    # 关键：patchright 自带的反检测靠它默认的参数集合，手动加 --no-sandbox /
+    # --disable-blink-features=AutomationControlled 反而会让 Turnstile 判成自动化环境（600010）。
+    # 所以这里只保留最小参数，跟 katabump-Renewal 一致。
+    args = ["--disable-infobars"]
     last_err = ""
     for attempt in range(1, attempts + 1):
         print("turnstile attempt " + str(attempt) + "/" + str(attempts) + " headless=" + str(HEADLESS))
@@ -482,21 +479,24 @@ def get_turnstile_token(attempts=3):
                 try:
                     browser = p.chromium.launch(channel=channel, headless=HEADLESS,
                                                 args=args, proxy=proxy_cfg)
+                    print("  launched patchright + " + channel)
                 except Exception as ex:
                     print("  launch channel=" + channel + " failed: " + str(ex)[:120])
                     browser = None
             if browser is None:
                 browser = p.chromium.launch(headless=HEADLESS, args=args, proxy=proxy_cfg)
-            ctx = browser.new_context(
-                locale="en-US", timezone_id="Europe/Bucharest",
-                viewport={"width": 1440, "height": 900},
-                proxy=proxy_cfg,
-            )
+                print("  launched bundled chromium")
+            ctx = browser.new_context(proxy=proxy_cfg)
             page = ctx.new_page()
             try:
                 page.goto(BASE + "/en", wait_until="domcontentloaded", timeout=60000)
                 page.wait_for_timeout(3000)
                 _probe_turnstile_api(page, "before render")
+                try:
+                    ua = page.evaluate("() => navigator.userAgent")
+                    print("  ua: " + str(ua)[:160])
+                except Exception:
+                    pass
                 page.evaluate(TURNSTILE_JS, sitekey)
 
                 deadline = time.time() + wait_sec
