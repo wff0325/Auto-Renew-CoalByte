@@ -245,6 +245,17 @@ def node_to_outbound(link, tag="proxy"):
             ob["tls"]["insecure"] = True
         return ob
 
+    if scheme == "anytls":
+        ob = {"type": "anytls", "tag": tag, "server": host, "server_port": port,
+              "password": unquote(u.username or ""),
+              "tls": {"enabled": True,
+                      "server_name": _q1(q, "sni", default=host),
+                      "insecure": bool(_q1(q, "insecure", "allowInsecure"))}}
+        fp = _q1(q, "fp")
+        if fp:
+            ob["tls"]["utls"] = {"enabled": True, "fingerprint": fp}
+        return ob
+
     if scheme in ("socks5", "socks", "socks5h"):
         return {"type": "socks", "tag": tag, "server": host, "server_port": port,
                 "version": "5",
