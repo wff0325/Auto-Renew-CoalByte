@@ -41,13 +41,24 @@ jobs:
       - name: ⚙️ 设置代理 (sing-box + VLESS_LINK)
         env:
           VLESS_LINK: ${{ secrets.VLESS_LINK }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -e
-          VER=$(curl -s https://api.github.com/repos/SagerNet/sing-box/releases/latest | grep -oP '"tag_name": "v\K[^"]+' | head -1)
+          # GitHub API 会被限流，取不到就用兜底版本，别让整个 job 挂掉
+          VER=$(curl -s -H "Authorization: Bearer $GH_TOKEN" \
+                  https://api.github.com/repos/SagerNet/sing-box/releases/latest \
+                | grep -oP '"tag_name": "v\K[^"]+' | head -1 || true)
+          if [ -z "$VER" ]; then VER="1.14.9"; echo "API 限流，用兜底版本"; fi
           echo "sing-box v$VER"
-          curl -sSL -o sb.tar.gz "https://github.com/SagerNet/sing-box/releases/download/v${VER}/sing-box-${VER}-linux-amd64.tar.gz"
+          URL="https://github.com/SagerNet/sing-box/releases/download/v${VER}/sing-box-${VER}-linux-amd64.tar.gz"
+          for try in 1 2 3; do
+            curl -sSL --retry 3 -o sb.tar.gz "$URL" || true
+            if tar tzf sb.tar.gz >/dev/null 2>&1; then break; fi
+            echo "第 $try 次下载不是有效压缩包，重试..."; sleep 3
+          done
           tar xzf sb.tar.gz
           sudo install "sing-box-${VER}-linux-amd64/sing-box" /usr/local/bin/sing-box
+          sing-box version
           python singbox_config.py config.json
           nohup sing-box run -c config.json > singbox.log 2>&1 &
           for i in $(seq 1 25); do
@@ -56,6 +67,8 @@ jobs:
           done
           echo "exit ip: $(curl -s --max-time 10 -x socks5h://127.0.0.1:1080 https://api.ipify.org || echo FAILED)"
           tail -20 singbox.log || true
+          # 代理挂了也别让签到/领奖励一起挂掉；续期那步会自己发现并跳过
+          exit 0
 
       - name: 🚀 自动签到任务 & 续期
         env:
