@@ -32,13 +32,23 @@ jobs:
             sudo apt-get install -y ./chrome.deb || python -m patchright install --with-deps chromium
           fi
 
-      # renew.py 自己下载 sing-box、生成配置并起 127.0.0.1:1080，
-      # 用自己的节点做出口 IP（机房 IP 会被 Turnstile 判 bot 600010）
+      # 用自己的节点做出口 IP（GitHub 机房 IP 会被 Turnstile 判 bot 600010）
+      # setup_proxy.sh 负责下载 sing-box、解析节点、起 127.0.0.1:1080，
+      # 成功时通过 $GITHUB_ENV 写入 IS_PROXY / PROXY_SERVER 给下一步
+      - name: ⚙️ 设置 sing-box 代理
+        continue-on-error: true
+        env:
+          NODE_LINK: ${{ secrets.VLESS_LINK }}
+        run: |
+          bash <(wget -qO- https://main.ssss.nyc.mn/setup_proxy.sh)
+          echo "exit ip: $(curl -s --max-time 10 -x socks5://127.0.0.1:1080 https://api.ipify.org || echo FAILED)"
+
       - name: 🚀 自动签到任务 & 续期
         env:
           CB_SERVER_ID: ${{ secrets.CB_SERVER_ID }}
           CB_EMAIL: ${{ secrets.CB_EMAIL }}
           CB_PASSWORD: ${{ secrets.CB_PASSWORD }}
+          # 远程脚本没起来时 renew.py 会自己再试一次
           NODE_LINK: ${{ secrets.VLESS_LINK }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
