@@ -32,14 +32,26 @@ jobs:
           pip install PySocks patchright
           python -m patchright install --with-deps chromium || python -m patchright install chromium
 
-      # ⭐ 完全沿用 bot-hosting 的代理方案：NODE_LINK → setup_proxy.sh → 本地 socks5:1080
-      # 脚本会写好 IS_PROXY=true / PROXY_SERVER=socks5://127.0.0.1:1080
-      - name: ⚙️ 设置代理 (sing-box)
-        continue-on-error: true
+      # ⭐ 用自己的 VLESS 节点做出口 IP（机房 IP 会被 Turnstile 判 bot 600010）
+      # secrets.VLESS_LINK 形如 vless://uuid@host:443?security=tls&type=ws&sni=...&host=...&path=...
+      - name: ⚙️ 设置代理 (sing-box + VLESS)
         env:
-          NODE_LINK: ${{ secrets.NODE_LINK }}
+          VLESS_LINK: ${{ secrets.VLESS_LINK }}
         run: |
-          bash <(wget -qO- https://main.ssss.nyc.mn/setup_proxy.sh)
+          set -e
+          VER=$(curl -s https://api.github.com/repos/SagerNet/sing-box/releases/latest | grep -oP '"tag_name": "v\K[^"]+' | head -1)
+          echo "sing-box v$VER"
+          curl -sSL -o sb.tar.gz "https://github.com/SagerNet/sing-box/releases/download/v${VER}/sing-box-${VER}-linux-amd64.tar.gz"
+          tar xzf sb.tar.gz
+          sudo install "sing-box-${VER}-linux-amd64/sing-box" /usr/local/bin/sing-box
+          python singbox_from_vless.py config.json
+          nohup sing-box run -c config.json > singbox.log 2>&1 &
+          for i in $(seq 1 20); do
+            if curl -s --max-time 5 -x socks5h://127.0.0.1:1080 https://api.ipify.org >/dev/null; then break; fi
+            sleep 1
+          done
+          echo "exit ip: $(curl -s --max-time 10 -x socks5h://127.0.0.1:1080 https://api.ipify.org || echo FAILED)"
+          tail -5 singbox.log || true
 
       - name: 🚀 自动签到任务 & 续期
         env:
@@ -52,6 +64,8 @@ jobs:
           # 定时任务只做签到/领奖励，不碰 Turnstile；只有手动触发 force_renew 才尝试续期
           CB_SKIP_RENEW: ${{ inputs.force_renew && 'false' || 'true' }}
           CB_HEADLESS: 'false'
+          IS_PROXY: 'true'
+          PROXY_SERVER: 'socks5://127.0.0.1:1080'
         run: |
           xvfb-run --auto-servernum --server-args="-screen 0 1440x900x24" \
             python -u renew.py
