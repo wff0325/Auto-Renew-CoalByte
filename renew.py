@@ -452,7 +452,7 @@ def get_turnstile_token(attempts=3):
         with sync_playwright() as p:
             browser = p.chromium.launch(headless=HEADLESS, args=args, proxy=proxy_cfg)
             ctx = browser.new_context(
-                user_agent=UA, locale="en-US", timezone_id="Europe/Bucharest",
+                locale="en-US", timezone_id="Europe/Bucharest",
                 viewport={"width": 1366, "height": 850},
             )
             page = ctx.new_page()
