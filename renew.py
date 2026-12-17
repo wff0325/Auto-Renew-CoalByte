@@ -358,21 +358,16 @@ def discover_sitekey():
 
 
 TURNSTILE_JS = """
-async (sitekey) => {
-  const load = () => new Promise((res, rej) => {
-    if (window.turnstile && window.turnstile.render) return res();
-    const s = document.createElement('script');
-    s.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
-    s.onload = () => setTimeout(res, 200);
-    s.onerror = () => rej(new Error('turnstile script load failed'));
-    document.head.appendChild(s);
-  });
-  await load();
-  // api.js may set window.turnstile asynchronously after onload
-  for (let i = 0; i < 80 && !(window.turnstile && window.turnstile.render); i++) {
-    await new Promise(r => setTimeout(r, 100));
-  }
-  if (!window.turnstile || !window.turnstile.render) throw new Error('turnstile api not ready');
+(sitekey) => {
+  // Patchright runs page.evaluate in an isolated world, so window.turnstile set
+  // by the real script is invisible there. Create the widget from a real
+  // <script> tag (main world) and exchange token/error through shared DOM.
+  const mk = (id) => {
+    let e = document.getElementById(id);
+    if (!e) { e = document.createElement('div'); e.id = id; e.style.display = 'none'; document.body.appendChild(e); }
+    return e;
+  };
+  mk('cb-ts-token'); mk('cb-ts-err'); mk('cb-ts-state');
   let host = document.getElementById('cb-ts-host');
   if (!host) {
     host = document.createElement('div');
@@ -380,15 +375,27 @@ async (sitekey) => {
     host.style.cssText = 'position:fixed;left:24px;bottom:24px;z-index:2147483647;';
     document.body.appendChild(host);
   }
-  window.__cbTs = { token: null, err: null };
-  window.turnstile.render('#cb-ts-host', {
-    sitekey: sitekey,
-    theme: 'dark',
-    appearance: 'always',
-    callback: (t) => { window.__cbTs.token = t; },
-    'error-callback': (e) => { window.__cbTs.err = String(e); },
-    'expired-callback': () => { window.__cbTs.token = null; },
-  });
+  const code = "(function(){"
+    + "function set(id,v){var e=document.getElementById(id);if(e)e.textContent=String(v);}"
+    + "function boot(){try{window.turnstile.render('#cb-ts-host',{"
+    + "sitekey:" + JSON.stringify(sitekey) + ","
+    + "appearance:'always',theme:'dark',"
+    + "callback:function(t){set('cb-ts-token',t);set('cb-ts-state','ok');},"
+    + "'error-callback':function(e){set('cb-ts-err',e);set('cb-ts-state','err');},"
+    + "'expired-callback':function(){set('cb-ts-token','');set('cb-ts-state','expired');}"
+    + "});set('cb-ts-state','rendered');}catch(e){set('cb-ts-err',String(e));set('cb-ts-state','throw');}}"
+    + "function waitApi(n){if(window.turnstile&&window.turnstile.render)return boot();"
+    + "if(n>200){set('cb-ts-err','api not ready');set('cb-ts-state','err');return;}"
+    + "setTimeout(function(){waitApi(n+1);},100);}"
+    + "var s=document.createElement('script');"
+    + "s.src='https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';"
+    + "s.onload=function(){waitApi(0);};"
+    + "s.onerror=function(){set('cb-ts-err','script load failed');set('cb-ts-state','err');};"
+    + "document.head.appendChild(s);"
+    + "})();";
+  const sc = document.createElement('script');
+  sc.textContent = code;
+  document.head.appendChild(sc);
   return true;
 }
 """
@@ -454,57 +461,40 @@ def get_turnstile_token(attempts=3):
                 page.wait_for_timeout(2000)
                 _probe_turnstile_api(page, "before render")
                 page.evaluate(TURNSTILE_JS, sitekey)
-                # Turnstile renders a cross-origin iframe inside the host; the real
-                # checkbox lives there, not in the host div.
-                widget = None
-                for fr in page.frames:
-                    if fr is page.main_frame:
-                        continue
-                    try:
-                        if fr.locator('.cbf-checkbox, input[type=checkbox], [role=checkbox]').count() > 0:
-                            widget = fr
-                            break
-                    except Exception:
-                        pass
-                if widget is None:
-                    for fr in page.frames:
-                        if fr is page.main_frame:
-                            continue
-                        url = fr.url or ""
-                        if 'challenges.cloudflare.com' in url:
-                            widget = fr
-                            break
-                print("  turnstile widget frame: " + (widget.url[:80] if widget else "not found"))
 
-                deadline = time.time() + 75
+                deadline = time.time() + 90
                 last_click = 0
                 token = ""
+                last_state = ""
                 while time.time() < deadline:
-                    state = page.evaluate("() => window.__cbTs || {}")
+                    state = page.evaluate(
+                        "() => { const g = (id) => { const e = document.getElementById(id);"
+                        " return e ? (e.textContent || '') : ''; };"
+                        " return { token: g('cb-ts-token'), err: g('cb-ts-err'), st: g('cb-ts-state') }; }")
                     token = state.get("token") or ""
+                    st = state.get("st") or ""
+                    if st and st != last_state:
+                        print("  turnstile state: " + st)
+                        last_state = st
                     if token:
                         break
                     err = str(state.get("err") or "")
                     if err:
                         last_err = "turnstile error " + err
                         print("  " + last_err)
-                        if err == "600010":
-                            break
+                        break
                     now = time.time()
-                    if widget is not None and now - last_click >= 5:
+                    if now - last_click >= 5:
                         last_click = now
                         try:
-                            box = widget.locator(
-                                '.cbf-checkbox, input[type=checkbox], [role=checkbox]').first.bounding_box(timeout=3000)
-                            if not box:
-                                box = widget.locator('body').bounding_box(timeout=3000)
+                            box = page.locator('#cb-ts-host').bounding_box(timeout=2000)
                             if box and box.get("width", 0) > 0:
-                                cx = box["x"] + box["width"] / 2
+                                cx = box["x"] + 30
                                 cy = box["y"] + box["height"] / 2
-                                page.mouse.move(cx - 30, cy - 12)
-                                page.wait_for_timeout(120)
+                                page.mouse.move(cx - 35, cy - 12)
+                                page.wait_for_timeout(150)
                                 page.mouse.move(cx, cy, steps=8)
-                                page.wait_for_timeout(120)
+                                page.wait_for_timeout(150)
                                 page.mouse.click(cx, cy)
                                 print("  clicked turnstile checkbox at " + str(int(cx)) + "," + str(int(cy)))
                         except Exception as ex:
