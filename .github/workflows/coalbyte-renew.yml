@@ -70,8 +70,8 @@ jobs:
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
           CB_RENEW_THRESHOLD_HOURS: ${{ inputs.force_renew && '999999' || vars.CB_RENEW_THRESHOLD_HOURS || '36' }}
-          # 定时任务只做签到/领奖励，不碰 Turnstile；只有手动触发 force_renew 才尝试续期
-          CB_SKIP_RENEW: ${{ inputs.force_renew && 'false' || 'true' }}
+          # 定时任务也会在剩余时间低于阈值时自动续期；手动 force_renew 则无视阈值立即续
+          CB_SKIP_RENEW: 'false'
           CB_HEADLESS: 'false'
           CB_BROWSER_CHANNEL: 'chrome'
           CB_TURNSTILE_TIMEOUT: '180'
