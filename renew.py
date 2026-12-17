@@ -450,14 +450,6 @@ def get_turnstile_token(attempts=3):
             )
             page = ctx.new_page()
             try:
-                # Page level proxy routing: external JS from Cloudflare must go
-                # through the same exit IP as coalbyte.com, or Cloudflare 600010.
-                if proxy_cfg:
-                    try:
-                        page.route("https://challenges.cloudflare.com/**",
-                                   lambda route: route.continue_(proxy=proxy_cfg))
-                    except Exception as ex:
-                        print("  route setup err: " + str(ex)[:100])
                 page.goto(BASE + "/en", wait_until="domcontentloaded", timeout=60000)
                 page.wait_for_timeout(2000)
                 _probe_turnstile_api(page, "before render")
