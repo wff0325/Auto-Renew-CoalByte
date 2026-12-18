@@ -543,20 +543,39 @@ def claim(token, action, item_id=None):
 
 
 def trigger_console_pulse(token):
-    """重启服务器触发 daily_console_pulse（接口公开，不需要 token）。"""
+    """重启服务器触发 daily_console_pulse（接口公开，不需要 token）。失败自动重试。"""
     q = "/api/pelican/power?email=" + quote(EMAIL)
-    st, j = http_json(BASE + q, data={"id": SERVER_ID, "signal": "restart"}, method="POST",
-                      headers={"X-CoalByte-Lang": "en"})
-    print("  power restart -> HTTP " + str(st) + " " + str(j)[:160])
-    if st != 200 or not (isinstance(j, dict) and j.get("success")):
-        return False
+    for attempt in range(1, 4):
+        st, j = http_json(BASE + q, data={"id": SERVER_ID, "signal": "restart"}, method="POST",
+                          headers={"X-CoalByte-Lang": "en"})
+        if st == 200 and isinstance(j, dict) and j.get("success"):
+            print("  power restart ok: " + str(j.get("message") or j)[:160])
+            break
+        print("  power restart 第 " + str(attempt) + " 次失败: HTTP " + str(st) + " " + str(j)[:600])
+        if attempt == 3:
+            return False
+        time.sleep(10)
+
+    # 等服务器重启完成
     for _ in range(12):
         time.sleep(5)
         info = get_server_info()
         if info.get("status") == "online":
             print("  server back online")
-            return True
-    return True
+            break
+
+    # 确认任务真的记上了（重启成功但进度没更新的情况也遇到过）
+    for _ in range(3):
+        try:
+            qs = {x["id"]: x for x in get_quests(token).get("quests") or []}.get("daily_console_pulse") or {}
+            if qs.get("completed") or qs.get("claimable"):
+                print("  daily_console_pulse 进度 " + str(qs.get("progress")) + "/" + str(qs.get("target")))
+                return True
+        except Exception as ex:
+            print("  quest check failed: " + str(ex)[:100])
+        time.sleep(5)
+    print("  daily_console_pulse 进度未更新")
+    return False
 
 
 def trigger_file_work():
