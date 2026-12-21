@@ -503,16 +503,16 @@ def auth_headers(token):
 # --------------------------------------------------------------------------
 # 站点 API
 # --------------------------------------------------------------------------
-def get_renew_status():
+def get_renew_status(token):
     q = "/api/pelican/renew?serverId=" + quote(SERVER_ID) + "&email=" + quote(EMAIL)
-    st, j = http_json(BASE + q)
+    st, j = http_json(BASE + q, headers=auth_headers(token))
     if st != 200 or not isinstance(j, dict):
         raise RuntimeError("查询续期状态失败 HTTP " + str(st) + " " + str(j)[:200])
     return j
 
 
-def get_server_info():
-    st, j = http_json(BASE + "/api/pelican/server?id=" + quote(SERVER_ID))
+def get_server_info(token):
+    st, j = http_json(BASE + "/api/pelican/server?id=" + quote(SERVER_ID), headers=auth_headers(token))
     if st == 200 and isinstance(j, dict) and j.get("server"):
         return j["server"]
     return {}
@@ -543,11 +543,11 @@ def claim(token, action, item_id=None):
 
 
 def trigger_console_pulse(token):
-    """重启服务器触发 daily_console_pulse（接口公开，不需要 token）。失败自动重试。"""
+    """重启服务器触发 daily_console_pulse。接口现在要 Authorization token，失败自动重试。"""
     q = "/api/pelican/power?email=" + quote(EMAIL)
     for attempt in range(1, 4):
         st, j = http_json(BASE + q, data={"id": SERVER_ID, "signal": "restart"}, method="POST",
-                          headers={"X-CoalByte-Lang": "en"})
+                          headers=auth_headers(token))
         if st == 200 and isinstance(j, dict) and j.get("success"):
             print("  power restart ok: " + str(j.get("message") or j)[:160])
             break
@@ -559,7 +559,7 @@ def trigger_console_pulse(token):
     # 等服务器重启完成
     for _ in range(12):
         time.sleep(5)
-        info = get_server_info()
+        info = get_server_info(token)
         if info.get("status") == "online":
             print("  server back online")
             break
@@ -578,8 +578,8 @@ def trigger_console_pulse(token):
     return False
 
 
-def trigger_file_work():
-    """写探针文件触发 daily_file_work。"""
+def trigger_file_work(token):
+    """写探针文件触发 daily_file_work。接口现在要 Authorization token。"""
     body = {
         "id": SERVER_ID,
         "action": "write",
@@ -587,7 +587,7 @@ def trigger_file_work():
         "content": "probe " + datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") + "\n",
     }
     st, j = http_json(BASE + "/api/pelican/files", data=body, method="POST",
-                      headers={"X-CoalByte-Lang": "en"})
+                      headers=auth_headers(token))
     print("  file write -> HTTP " + str(st) + " " + str(j)[:160])
     return st == 200 and isinstance(j, dict) and j.get("success")
 
@@ -624,7 +624,7 @@ def run_quests(token):
     q = qmap.get("daily_file_work")
     if q and not q.get("claimed") and not q.get("completed"):
         print("  trigger daily_file_work (write probe file)")
-        trigger_file_work()
+        trigger_file_work(token)
 
     # 3) 领取所有可领的任务 / Battlepass 等级（领完 XP 可能解锁新等级，循环几次）
     for _ in range(5):
@@ -890,7 +890,7 @@ def get_turnstile_token(attempts=3):
 # 续期
 # --------------------------------------------------------------------------
 def do_renew(token, turnstile_token):
-    info = get_server_info()
+    info = get_server_info(token)
     server_type = info.get("service_type") or info.get("server_type") or "generic"
     body = {
         "serverId": SERVER_ID,
@@ -984,7 +984,7 @@ def main():
 
     # 2) 续期
     try:
-        status = get_renew_status()
+        status = get_renew_status(token)
         remaining = int(status.get("remainingSeconds") or 0)
         cost = int(status.get("renewCostCredits") or 25)
         expires_at = status.get("expiresAt") or ""
@@ -1012,7 +1012,7 @@ def main():
                 errors.append(renew_detail)
             else:
                 renew_result = "ok"
-                check = get_renew_status()
+                check = get_renew_status(token)
                 expires_at = check.get("expiresAt") or expires_at
                 renew_detail = "余额 " + str(j.get("new_balance")) + "，到期 " + fmt_bj(expires_at)
                 print("renew OK: " + renew_detail)
