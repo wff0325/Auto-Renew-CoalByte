@@ -1,4 +1,4 @@
-﻿"""CoalByte 自动续期 + 自动签到/任务（邮箱密码登录，官方 API + Patchright 过 Turnstile）。
+﻿"""CoalByte 自动续期 + 自动签到/任务（邮箱密码登录，官方 API + SeleniumBase UC 过 Turnstile）。
 
 流程：
   1. Supabase 邮箱密码登录拿 access_token（也支持 CB_REFRESH_TOKEN）。
@@ -8,7 +8,8 @@
        - 触发 daily_file_work：写一个探针文件（/api/pelican/files action=write）
        - 领取所有可领的任务奖励与 CoalByte Pass 等级奖励
   3. 续期：到期剩余时间 <= 阈值（默认 36 小时）且余额 >= 25 时：
-       - Patchright 启动 Chromium 打开 coalbyte.com，渲染 Turnstile 拿 token
+       - SeleniumBase UC（katabump-Renewal 同款逻辑）打开 coalbyte.com，渲染 Turnstile 拿 token；
+         SeleniumBase 失败时回退 Patchright（原逻辑）
        - POST /api/pelican/renew 完成续期（+5 天，扣 25 Credits）
   4. Telegram 通知（可选）。
 
@@ -18,8 +19,10 @@
   CB_SKIP_QUESTS            true 时跳过任务（默认 false）
   CB_SKIP_RENEW             true 时跳过续期（默认 false）
   CB_BROWSER                false 时不用浏览器过 Turnstile（默认 true）
-  CB_HEADLESS               true 时无头运行（默认 false，配合 xvfb-run）
+  CB_HEADLESS               true 时无头运行（默认 false，过盾建议保持 false）
   CB_BROWSER_CHANNEL        chrome / msedge，用系统浏览器过 Turnstile（默认自动探测）
+  CB_SHIELD_ENGINE          过盾引擎：auto（默认，SeleniumBase UC 优先，失败回退 Patchright）
+                            / seleniumbase / patchright
   CB_TURNSTILE_TIMEOUT      等待 Turnstile token 的秒数（默认 120）
   CB_TURNSTILE_SITEKEY      覆盖站点 sitekey（默认运行时从站点 bundle 抓）
   CB_SUPABASE_URL / CB_SUPABASE_KEY  覆盖自动发现的 Supabase 配置
@@ -44,6 +47,7 @@ import tarfile
 import time
 import urllib.error
 import urllib.request
+import zipfile
 from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
@@ -73,6 +77,8 @@ SKIP_QUESTS = (os.environ.get("CB_SKIP_QUESTS") or "false").lower() == "true"
 SKIP_RENEW = (os.environ.get("CB_SKIP_RENEW") or "false").lower() == "true"
 USE_BROWSER = (os.environ.get("CB_BROWSER") or "true").lower() != "false"
 HEADLESS = (os.environ.get("CB_HEADLESS") or "false").lower() == "true"
+# auto：SeleniumBase UC 优先，失败回退 Patchright；也可强制 seleniumbase / patchright
+SHIELD_ENGINE = (os.environ.get("CB_SHIELD_ENGINE") or "auto").strip().lower()
 
 IS_PROXY = (os.environ.get("IS_PROXY") or "false").lower() == "true"
 PROXY_SERVER = (os.environ.get("CB_PROXY") or os.environ.get("PROXY_SERVER") or "").strip()
@@ -278,8 +284,9 @@ def _http_get(url, timeout=60):
 
 def ensure_singbox():
     """下载 sing-box 到当前目录（已存在就复用）。返回可执行文件路径。"""
-    exe = os.path.join(os.getcwd(), "sing-box.exe" if sys.platform == "win32" else "sing-box")
-    if os.path.exists(exe) and os.access(exe, os.X_OK):
+    is_win = sys.platform == "win32"
+    exe = os.path.join(os.getcwd(), "sing-box.exe" if is_win else "sing-box")
+    if os.path.exists(exe) and (is_win or os.access(exe, os.X_OK)):
         return exe
 
     arch = {"x86_64": "amd64", "AMD64": "amd64", "aarch64": "arm64",
@@ -295,6 +302,34 @@ def ensure_singbox():
     if not re.match(r"^\d+\.\d+\.\d+$", ver):
         ver = SB_FALLBACK_VERSION
         print("sing-box 用兜底版本 v" + ver)
+
+    if is_win:
+        name = "sing-box-" + ver + "-windows-" + arch
+        url = "https://github.com/SagerNet/sing-box/releases/download/v" + ver + "/" + name + ".zip"
+        tmp = os.path.join(os.getcwd(), "sing-box.zip")
+        for try_no in range(1, 4):
+            try:
+                print("下载 sing-box v" + ver + " (第 " + str(try_no) + " 次)")
+                with open(tmp, "wb") as f:
+                    f.write(_http_get(url, timeout=180))
+                if zipfile.is_zipfile(tmp):
+                    break
+                print("  不是有效压缩包，重试")
+            except Exception as ex:
+                print("  下载失败: " + str(ex)[:120])
+            time.sleep(3)
+        else:
+            raise RuntimeError("sing-box 下载失败，无法获取代理")
+
+        with zipfile.ZipFile(tmp) as zf:
+            member = next((n for n in zf.namelist()
+                           if n.endswith("/sing-box.exe") or n == "sing-box.exe"), None)
+            if member is None:
+                raise RuntimeError("压缩包里没有 sing-box.exe")
+            with zf.open(member) as src, open(exe, "wb") as f:
+                shutil.copyfileobj(src, f)
+        os.remove(tmp)
+        return exe
 
     name = "sing-box-" + ver + "-linux-" + arch
     url = "https://github.com/SagerNet/sing-box/releases/download/v" + ver + "/" + name + ".tar.gz"
@@ -664,7 +699,14 @@ def run_quests(token):
 
 
 # --------------------------------------------------------------------------
-# Turnstile (Patchright)
+# Turnstile（过盾）
+#   主引擎：SeleniumBase UC（移植自 katabump-Renewal）
+#     - uc_open_with_reconnect：页面加载期间断开 chromedriver 的 CDP 连接，避开自动化检测
+#     - execute_script 在主世界渲染独立 Turnstile 组件（sitekey 与站点一致）
+#     - 展开被 overflow:hidden 裁剪的 iframe，再用 uc_gui_click_x_y / uc_gui_click_captcha
+#       走 pyautogui 物理鼠标点击（不是 CDP 合成点击）
+#     - 轮询回调写入的 token，多轮重试
+#   备引擎：Patchright（原逻辑，保留兜底）
 # --------------------------------------------------------------------------
 def discover_sitekey():
     env_key = (os.environ.get("CB_TURNSTILE_SITEKEY") or "").strip()
@@ -780,19 +822,242 @@ def _detect_channel():
     return "chrome"
 
 
-def get_turnstile_token(attempts=3):
-    """用 Patchright 打开 coalbyte.com 渲染 Turnstile 拿到 token（带重试）。"""
+# ---- SeleniumBase UC 引擎（katabump-Renewal 同款过盾逻辑） ----
+# 注意：SeleniumBase 的 execute_script 直接交给 WebDriver / CDP 执行，脚本必须写成
+# 单行 "return (function(){...})()"，这样 WebDriver 和 UC 的 CDP 通道都能拿到返回值。
+_SB_RENDER_JS = (
+    "return (function(){"
+    "var sitekey=__SITEKEY__;"
+    "function mk(id){var e=document.getElementById(id);if(!e){e=document.createElement('div');"
+    "e.id=id;e.style.display='none';document.body.appendChild(e);}return e;}"
+    "function set(id,v){var e=document.getElementById(id);if(e)e.textContent=String(v);}"
+    "mk('cb-ts-token');mk('cb-ts-err');mk('cb-ts-state');"
+    "var host=document.getElementById('cb-ts-host');"
+    "if(!host){host=document.createElement('div');host.id='cb-ts-host';"
+    "host.style.cssText='position:fixed;left:24px;bottom:24px;z-index:2147483647;background:#111;padding:4px;';"
+    "document.body.appendChild(host);}"
+    "function boot(){"
+    "try{"
+    "if(host.getAttribute('data-rendered')==='1')return;"
+    "host.setAttribute('data-rendered','1');"
+    "window.turnstile.render(host,{sitekey:sitekey,theme:'dark',appearance:'always',"
+    "callback:function(t){set('cb-ts-token',t);set('cb-ts-state','ok');},"
+    "'error-callback':function(e){set('cb-ts-err',e);set('cb-ts-state','err');},"
+    "'expired-callback':function(){set('cb-ts-token','');set('cb-ts-state','expired');}});"
+    "set('cb-ts-state','rendered');"
+    "}catch(e){set('cb-ts-err',String(e));set('cb-ts-state','throw');}"
+    "}"
+    "if(window.turnstile&&window.turnstile.render){boot();return 'rendered';}"
+    "var s=document.getElementById('cf-turnstile-script');"
+    "if(!s){s=document.createElement('script');s.id='cf-turnstile-script';"
+    "s.src='https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';"
+    "s.async=true;s.defer=true;"
+    "s.onerror=function(){set('cb-ts-err','script load failed');set('cb-ts-state','err');};"
+    "document.head.appendChild(s);}"
+    "var n=0;(function waitApi(){if(window.turnstile&&window.turnstile.render){boot();return;}"
+    "if(++n>200){set('cb-ts-err','api not ready');set('cb-ts-state','err');return;}"
+    "setTimeout(waitApi,100);})();"
+    "return 'loading';"
+    "})()"
+)
+
+_SB_STATE_JS = (
+    "return (function(){"
+    "var g=function(id){var e=document.getElementById(id);return e?(e.textContent||''):'';};"
+    "return {token:g('cb-ts-token'),err:g('cb-ts-err'),st:g('cb-ts-state')};"
+    "})()"
+)
+
+_SB_PAGE_INFO_JS = (
+    "return (function(){"
+    "return {title:document.title||'',ready:document.readyState,ua:navigator.userAgent||'',"
+    "body:((document.body&&document.body.innerText)||'').slice(0,400)};"
+    "})()"
+)
+
+_SB_EXPAND_JS = (
+    "return (function(){"
+    "var host=document.getElementById('cb-ts-host');if(!host)return null;"
+    "var el=host;for(var i=0;i<20&&el;i++){el.style.overflow='visible';el.style.minWidth='max-content';el=el.parentElement;}"
+    "var frames=host.querySelectorAll('iframe');if(!frames.length)return null;"
+    "var f=frames[0];f.style.width='300px';f.style.height='65px';f.style.minWidth='300px';"
+    "f.style.visibility='visible';f.style.opacity='1';"
+    "var r=f.getBoundingClientRect();"
+    "return {x:r.x,y:r.y,w:r.width,h:r.height,cx:Math.round(r.x+30),cy:Math.round(r.y+r.height/2)};"
+    "})()"
+)
+
+
+def _activate_window():
+    """Linux 下把浏览器窗口激活到前台，保证 pyautogui 物理点击落在页面上。"""
+    if sys.platform != "linux":
+        return
+    for cls in ["chrome", "chromium", "Chromium", "Chrome", "google-chrome"]:
+        try:
+            r = subprocess.run(["xdotool", "search", "--onlyvisible", "--class", cls],
+                               capture_output=True, text=True, timeout=3)
+            wids = [w for w in r.stdout.strip().split("\n") if w.strip()]
+            if wids:
+                subprocess.run(["xdotool", "windowactivate", "--sync", wids[0]],
+                               timeout=3, stderr=subprocess.DEVNULL)
+                time.sleep(0.2)
+                return
+        except Exception:
+            pass
+    try:
+        subprocess.run(["xdotool", "getactivewindow", "windowactivate"],
+                       timeout=3, stderr=subprocess.DEVNULL)
+    except Exception:
+        pass
+
+
+def _sb_state(sb):
+    try:
+        return sb.execute_script(_SB_STATE_JS) or {}
+    except Exception:
+        return {}
+
+
+def _sb_wait_shield(sb, timeout=45):
+    """等站点 Cloudflare 页面盾放行（标题/正文不再是 Just a moment）。"""
+    deadline = time.time() + timeout
+    last_try = time.time()
+    while time.time() < deadline:
+        info = {}
+        try:
+            info = sb.execute_script(_SB_PAGE_INFO_JS) or {}
+        except Exception:
+            pass
+        title = (info.get("title") or "").lower()
+        body = (info.get("body") or "").lower()
+        challenge_page = (
+            "just a moment" in title
+            or "attention required" in title
+            or (len(body) < 500 and ("checking your browser" in body
+                                     or "verify you are human" in body
+                                     or "just a moment" in body))
+        )
+        if info.get("ready") == "complete" and not challenge_page:
+            return True
+        now = time.time()
+        if now - last_try >= 8:
+            last_try = now
+            _activate_window()
+            try:
+                sb.uc_gui_click_captcha()
+            except Exception:
+                pass
+        time.sleep(1)
+    return False
+
+
+def _sb_click_widget(sb):
+    """展开组件 iframe，用物理鼠标点复选框（uc_gui_click_x_y 优先，uc_gui_click_captcha 兜底）。"""
+    try:
+        box = sb.execute_script(_SB_EXPAND_JS)
+    except Exception:
+        box = None
+    if not box or not box.get("w"):
+        print("  widget iframe not ready")
+        return
+    _activate_window()
+    cx, cy = int(box.get("cx") or 0), int(box.get("cy") or 0)
+    try:
+        sb.uc_gui_click_x_y(cx, cy)
+        print("  clicked turnstile checkbox at " + str(cx) + "," + str(cy))
+        return
+    except Exception as ex:
+        print("  uc_gui_click_x_y err: " + str(ex)[:100])
+    try:
+        sb.uc_gui_click_captcha()
+        print("  uc_gui_click_captcha called")
+    except Exception as ex:
+        print("  uc_gui_click_captcha err: " + str(ex)[:100])
+
+
+def get_turnstile_token_sb(sitekey, wait_sec, attempts=3):
+    """SeleniumBase UC 模式过 Turnstile（katabump-Renewal 同款逻辑）。"""
+    try:
+        from seleniumbase import SB
+    except ImportError as ex:
+        raise RuntimeError("seleniumbase 未安装: " + str(ex))
+
+    sb_kwargs = {"uc": True, "headless": HEADLESS}
+    if IS_PROXY and PROXY_SERVER:
+        sb_kwargs["proxy"] = PROXY_SERVER.strip()
+    print("shield=seleniumbase headless=" + str(HEADLESS) + " wait=" + str(wait_sec) + "s proxy=" + str(sb_kwargs.get("proxy")))
+    render_js = _SB_RENDER_JS.replace("__SITEKEY__", json.dumps(sitekey))
+    last_err = ""
+    with SB(**sb_kwargs) as sb:
+        for attempt in range(1, attempts + 1):
+            print("turnstile(sb) attempt " + str(attempt) + "/" + str(attempts))
+            try:
+                sb.uc_open_with_reconnect(BASE + "/en", reconnect_time=8)
+            except Exception as ex:
+                last_err = "open failed: " + type(ex).__name__ + " " + str(ex)[:120]
+                print("  " + last_err)
+                if attempt < attempts:
+                    time.sleep(3)
+                continue
+
+            if not _sb_wait_shield(sb, 45):
+                print("  shield wait timeout, continue anyway")
+            try:
+                ua = sb.execute_script("return navigator.userAgent")
+                print("  ua: " + str(ua)[:160])
+            except Exception:
+                pass
+            try:
+                sb.execute_script(render_js)
+            except Exception as ex:
+                last_err = "render failed: " + type(ex).__name__ + " " + str(ex)[:120]
+                print("  " + last_err)
+                if attempt < attempts:
+                    time.sleep(3)
+                continue
+
+            deadline = time.time() + wait_sec
+            last_click = 0.0
+            last_state = ""
+            while time.time() < deadline:
+                state = _sb_state(sb)
+                token = state.get("token") or ""
+                st = state.get("st") or ""
+                if st and st != last_state:
+                    print("  turnstile state: " + st)
+                    last_state = st
+                if token and len(token) > 20:
+                    print("turnstile(sb) token ok len=" + str(len(token)))
+                    return token
+                err = str(state.get("err") or "")
+                if err:
+                    last_err = "turnstile error " + err
+                    print("  " + last_err)
+                    break
+                now = time.time()
+                if now - last_click >= 5:
+                    last_click = now
+                    _sb_click_widget(sb)
+                time.sleep(1)
+            try:
+                sb.save_screenshot("turnstile_failed.png")
+            except Exception:
+                pass
+            if attempt < attempts:
+                time.sleep(3)
+    raise RuntimeError("Turnstile 获取失败(seleniumbase): " + (last_err or "no token"))
+
+
+def get_turnstile_token_patchright(sitekey, wait_sec, attempts=3):
+    """用 Patchright 打开 coalbyte.com 渲染 Turnstile 拿到 token（备引擎，带重试）。"""
     try:
         from patchright.sync_api import sync_playwright
     except ImportError as ex:
         raise RuntimeError("patchright 未安装: " + str(ex))
 
-    sitekey = discover_sitekey()
-    print("turnstile sitekey " + sitekey)
     proxy_cfg = _turnstile_proxy_cfg()
     channel = _detect_channel()
-    wait_sec = int(os.environ.get("CB_TURNSTILE_TIMEOUT") or 120)
-    print("browser channel=" + str(channel) + " wait=" + str(wait_sec) + "s proxy=" + str(proxy_cfg))
+    print("shield=patchright browser channel=" + str(channel) + " wait=" + str(wait_sec) + "s proxy=" + str(proxy_cfg))
     # 关键：patchright 自带的反检测靠它默认的参数集合，手动加 --no-sandbox /
     # --disable-blink-features=AutomationControlled 反而会让 Turnstile 判成自动化环境（600010）。
     # 所以这里只保留最小参数，跟 katabump-Renewal 一致。
@@ -883,7 +1148,26 @@ def get_turnstile_token(attempts=3):
                     pass
             if attempt < attempts:
                 time.sleep(5)
-    raise RuntimeError("Turnstile 获取失败: " + (last_err or "no token"))
+    raise RuntimeError("Turnstile 获取失败(patchright): " + (last_err or "no token"))
+
+
+def get_turnstile_token(attempts=3):
+    """按 CB_SHIELD_ENGINE 选择过盾引擎：auto 时 SeleniumBase UC 优先，失败回退 Patchright。"""
+    sitekey = discover_sitekey()
+    print("turnstile sitekey " + sitekey)
+    wait_sec = int(os.environ.get("CB_TURNSTILE_TIMEOUT") or 120)
+    engine = SHIELD_ENGINE
+    if engine in ("auto", "sb", "seleniumbase", "uc"):
+        try:
+            return get_turnstile_token_sb(sitekey, wait_sec, attempts)
+        except Exception as ex:
+            msg = type(ex).__name__ + " " + str(ex)[:160]
+            if engine != "auto":
+                raise RuntimeError("过盾失败(seleniumbase): " + msg)
+            print("seleniumbase 过盾失败: " + msg + "，回退 patchright")
+            # 回退时缩短等待，避免整个 job 超时
+            return get_turnstile_token_patchright(sitekey, min(wait_sec, 120), min(attempts, 2))
+    return get_turnstile_token_patchright(sitekey, wait_sec, attempts)
 
 
 # --------------------------------------------------------------------------

@@ -11,55 +11,54 @@ permissions:
 
 jobs:
   renew:
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
+    # 和 katabump-Renewal 一样跑 Windows：SeleniumBase UC + pyautogui 物理点击过 Turnstile 最稳
+    runs-on: windows-latest
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
-      - uses: actions/setup-python@v5
+      - name: ⚙ 设置 Python
+        uses: actions/setup-python@v6
         with:
           python-version: '3.12'
 
-      - name: 🛠️ 装依赖
+      - name: 🛠️ 安装 Python 依赖
+        shell: pwsh
         run: |
-          sudo apt-get update
-          sudo apt-get install -y xvfb libnss3 libatk-bridge2.0-0 libgtk-3-0
-          pip install PySocks patchright requests[socks]
-          # 真 Chrome 指纹最好过 Turnstile；装不上就退回 bundled chromium
-          python -m patchright install --with-deps chrome || true
-          if ! command -v google-chrome >/dev/null 2>&1; then
-            curl -sSL -o chrome.deb https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
-            sudo apt-get install -y ./chrome.deb || python -m patchright install --with-deps chromium
-          fi
+          pip install seleniumbase requests pyautogui patchright PySocks
+          seleniumbase install chromedriver
 
       # 用自己的节点做出口 IP（GitHub 机房 IP 会被 Turnstile 判 bot 600010）
-      # setup_proxy.sh 负责下载 sing-box、解析节点、起 127.0.0.1:1080，
+      # setup_proxy.ps1 负责下载 sing-box、解析节点、起 127.0.0.1:1080，
       # 成功时通过 $GITHUB_ENV 写入 IS_PROXY / PROXY_SERVER 给下一步
-      - name: ⚙️ 设置 sing-box 代理
+      - name: ⚙ 设置代理 (sing-box)
         continue-on-error: true
+        shell: pwsh
         env:
-          NODE_LINK: ${{ secrets.VLESS_LINK }}
+          NODE_LINK: ${{ secrets.NODE_LINK || secrets.VLESS_LINK }}
         run: |
-          bash <(wget -qO- https://main.ssss.nyc.mn/setup_proxy.sh)
-          echo "exit ip: $(curl -s --max-time 10 -x socks5://127.0.0.1:1080 https://api.ipify.org || echo FAILED)"
+          pwsh -NoProfile -ExecutionPolicy Bypass -File ./setup_proxy.ps1
 
       - name: 🚀 自动签到任务 & 续期
+        shell: pwsh
         env:
           CB_SERVER_ID: ${{ secrets.CB_SERVER_ID }}
           CB_EMAIL: ${{ secrets.CB_EMAIL }}
           CB_PASSWORD: ${{ secrets.CB_PASSWORD }}
-          # 远程脚本没起来时 renew.py 会自己再试一次
-          NODE_LINK: ${{ secrets.VLESS_LINK }}
+          # setup_proxy.ps1 没起来时 renew.py 会自己再试一次（同样读 NODE_LINK）
+          NODE_LINK: ${{ secrets.NODE_LINK || secrets.VLESS_LINK }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
           # 只有剩余时间 ≤36 小时才会续期（renew.py 里判断），否则跳过、不扣 Credits
           CB_RENEW_THRESHOLD_HOURS: '36'
           CB_HEADLESS: 'false'
           CB_BROWSER_CHANNEL: 'chrome'
+          CB_SHIELD_ENGINE: 'auto'
           CB_TURNSTILE_TIMEOUT: '180'
+          PYTHONUTF8: "1"
+          PYTHONIOENCODING: "utf-8"
         run: |
-          xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" \
-            python -u renew.py
+          python -u renew.py
 
       - name: 📸 失败时上传截图
         if: failure()
@@ -69,8 +68,16 @@ jobs:
           path: turnstile_failed.png
           if-no-files-found: ignore
 
+      - name: 🧽 清理进程和临时文件
+        if: always()
+        shell: pwsh
+        run: |
+          Get-Process sing-box,chromedriver,chrome -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          Remove-Item -Force -ErrorAction SilentlyContinue sing-box.exe, sing-box-config.json, sing-box.log, sing-box.err, *.zip
+
       - name: 🧹 只保留最近一次运行记录
         if: always()
+        shell: bash
         run: |
           for id in $(gh api "repos/${{ github.repository }}/actions/runs?per_page=100" --jq '.workflow_runs[] | select(.id != ${{ github.run_id }}) | .id'); do
             gh api -X DELETE "repos/${{ github.repository }}/actions/runs/$id" >/dev/null 2>&1 || true
